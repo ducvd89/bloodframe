@@ -1,4 +1,3 @@
-#include <algorithm>
 #include <cstring>
 
 #include "spirv_module.h"
@@ -283,45 +282,6 @@ namespace dxvk {
       this->defIntType(64, 0),
       data.size(),
       data.data());
-  }
-  
-  
-  uint32_t SpirvModule::constf16(
-          float                   v) {
-    // Bloodframe: rounds to the nearest half, ties to even
-    uint32_t bits = 0;
-    std::memcpy(&bits, &v, sizeof(v));
-
-    const uint32_t sign = (bits >> 16) & 0x8000u;
-    const uint32_t magnitude = bits & 0x7fffffffu;
-    uint32_t data = 0;
-
-    if (magnitude > 0x7f800000u) {
-      data = 0x7e00u;
-    } else if (magnitude >= 0x477ff000u) {
-      data = 0x7c00u;
-    } else {
-      // Normal halves drop 13 mantissa bits, subnormal ones more
-      const uint32_t exponent = magnitude >> 23;
-      const bool     normal   = exponent >= 113u;
-      const uint32_t shift    = normal ? 13u : std::min(126u - exponent, 31u);
-      const uint32_t value    = normal
-        ? magnitude - (112u << 23)
-        : (magnitude & 0x7fffffu) | 0x800000u;
-
-      const uint32_t rest = value & ((1u << shift) - 1u);
-      const uint32_t tie  = 1u << (shift - 1u);
-
-      data = value >> shift;
-      data += (rest > tie || (rest == tie && (data & 1u))) ? 1u : 0u;
-    }
-
-    data |= sign;
-
-    return this->defConst(
-      spv::OpConstant,
-      this->defFloatType(16),
-      1, &data);
   }
   
   

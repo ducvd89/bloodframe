@@ -3,11 +3,14 @@
 //   lsfg4-graph-test                            check the graph at many sizes
 //   lsfg4-graph-test --dump W H SCALE WIDE      print it, to compare with another trace
 #include "v4_0/graph.hpp"
+#include "v4_0/shader.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <array>
 #include <iostream>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -44,19 +47,19 @@ void dump(const Graph& graph) {
     }
     for (size_t slot = 0; slot < 2; ++slot) {
         const auto& passes = graph.slots[slot];
-        const auto list = [slot](const char* name, const std::vector<Pass>& all) {
+        constexpr std::array<const char*, 4> stages{ "frame", "overlay", "flow", "generate" };
+        const auto list = [&](const std::vector<Pass>& all) {
             for (const auto& pass : all) {
-                std::printf("%zu %s %u %ux%u in", slot, name, pass.shader, pass.groupsX, pass.groupsY);
+                std::printf("%zu %s %u %ux%u wave %u in", slot, stages.at(static_cast<size_t>(pass.stage)),
+                    pass.shader, pass.groupsX, pass.groupsY, pass.wave);
                 printRefs(pass.inputs);
                 std::printf(" out");
                 printRefs(pass.outputs);
                 std::printf("\n");
             }
         };
-        list("frame", passes.frame);
-        list("overlay", passes.overlay);
-        list("flow", passes.flow);
-        list("generate", passes.generate);
+        list(passes.analysis);
+        list(passes.generate);
     }
 }
 
@@ -76,7 +79,11 @@ void check(uint32_t width, uint32_t height, float scale, bool wideColor) {
     for (size_t slot = 0; slot < 2; ++slot) {
         const auto& passes = graph.slots[slot];
         std::set<ImageRef> written;
-        for (const auto* list : { &passes.frame, &passes.overlay, &passes.flow, &passes.generate }) {
+        std::map<ImageRef, Stage> writtenBy;
+        std::set<ImageRef> waveReads;
+        std::set<ImageRef> waveWrites;
+        uint32_t wave = 0;
+        for (const auto* list : { &passes.analysis, &passes.generate }) {
             for (const auto& pass : *list) {
                 const auto where = name + "shader " + std::to_string(pass.shader) + ": ";
                 const auto& layout = shaderLayout(pass.shader);
@@ -86,10 +93,31 @@ void check(uint32_t width, uint32_t height, float scale, bool wideColor) {
                 require(pass.inputs.size() == layout.inputs && pass.outputs.size() == layout.outputs,
                     where + "slot count");
                 require(pass.groupsX > 0 && pass.groupsY > 0, where + "empty dispatch");
+                require((pass.stage == Stage::Generate) == (list == &passes.generate), where + "stage");
+                require(pass.wave >= wave, where + "not in the order of the waves");
+                if (pass.wave != wave) {
+                    wave = pass.wave;
+                    waveReads.clear();
+                    waveWrites.clear();
+                }
+                // Passes of one wave run side by side.
+                for (const ImageRef ref : pass.inputs)
+                    require(ref < 0 || !waveWrites.contains(ref), where + "reads what its wave writes");
+                for (const ImageRef ref : pass.outputs)
+                    require(ref < 0 || (!waveWrites.contains(ref) && !waveReads.contains(ref)),
+                        where + "writes what its wave uses");
+                waveReads.insert(pass.inputs.begin(), pass.inputs.end());
+                waveWrites.insert(pass.outputs.begin(), pass.outputs.end());
+                // The later stages can be left out.
+                for (const ImageRef ref : pass.inputs)
+                    require(!writtenBy.contains(ref) || writtenBy.at(ref) <= pass.stage,
+                        where + "needs a later stage");
+                for (const ImageRef ref : pass.outputs)
+                    if (ref >= 0) writtenBy[ref] = pass.stage;
                 for (const ImageRef ref : pass.inputs) {
                     if (ref == kNone) continue;
                     if (ref == kFrame) {
-                        require(list == &passes.frame, where + "real frame read after its own passes");
+                        require(pass.stage == Stage::Frame, where + "real frame read after its own passes");
                         continue;
                     }
                     require(ref >= 0 && static_cast<size_t>(ref) < graph.images.size(), where + "input");
@@ -112,6 +140,8 @@ void check(uint32_t width, uint32_t height, float scale, bool wideColor) {
                 }
             }
         }
+        // The longest chain: pyramid, features, then two chains of seven or six passes per level.
+        require(wave <= 12 + 13 * graph.levels, name + "waits more often than the passes need");
         require(passes.generate.size() == 1, name + "one pass per generated frame");
         const auto& generate = passes.generate.front();
         // The current colour copy is this slot's, the previous one is the other slot's.
@@ -130,6 +160,39 @@ void check(uint32_t width, uint32_t height, float scale, bool wideColor) {
         if (graph.images[i].history)
             require(writtenAnywhere.contains(static_cast<ImageRef>(i)), name + "history without a writer");
     require(graph.images[0].format == (wideColor ? ImageFormat::Rgba16f : ImageFormat::Rgba8), name + "colour format");
+}
+
+// A SPIR-V header, a workgroup size and further instructions.
+std::vector<uint8_t> module(uint32_t width, uint32_t height, const std::vector<uint32_t>& more) {
+    std::vector<uint32_t> words{ 0x07230203, 0x00010300, 0, 10, 0, (6U << 16U) | 16U, 1, 17, width, height, 1 };
+    words.insert(words.end(), more.begin(), more.end());
+    std::vector<uint8_t> bytes(words.size() * sizeof(uint32_t));
+    std::memcpy(bytes.data(), words.data(), bytes.size());
+    return bytes;
+}
+
+void checkWorkgroups() {
+    const std::vector<uint32_t> position{ (4U << 16U) | 71U, 2, 11, 28 };
+    auto shader = module(8, 4, position);
+    widenWorkgroup(shader);
+    require(shader == module(8, 8, position), "workgroup not widened, or something else changed");
+
+    const auto refused = [](std::vector<uint8_t> bytes, const std::string& what) {
+        const auto before = bytes;
+        try {
+            widenWorkgroup(bytes);
+        } catch (const std::invalid_argument&) {
+            require(bytes == before, "changed a refused shader: " + what);
+            return;
+        }
+        throw std::runtime_error("widened " + what);
+    };
+    refused(module(8, 8, position), "another size");
+    refused(module(8, 4, { (4U << 16U) | 71U, 2, 11, 27 }), "a shader that knows its place in the group");
+    refused(module(8, 4, { (4U << 16U) | 59U, 2, 3, 4 }), "a shader with group memory");
+    refused(module(8, 4, { (4U << 16U) | 224U, 2, 2, 3 }), "a shader with a barrier");
+    refused(module(8, 4, { 0 }), "a broken shader");
+    refused({ 1, 2, 3 }, "no shader");
 }
 
 void requireThrows(uint32_t width, uint32_t height, float scale) {
@@ -155,6 +218,7 @@ int main(int argc, char** argv) {
             for (const float scale : { 0.25F, 0.3F, 0.5F, 0.7F, 1.0F })
                 for (const bool wideColor : { false, true })
                     check(width, height, scale, wideColor);
+        checkWorkgroups();
         // Known level counts: the shorter side is halved until the next level would be one texel.
         require(buildGraph(1920, 1080, 1.0F, false).levels == 9, "1080p levels");
         require(buildGraph(1280, 720, 0.25F, false).levels == 6, "720p at a quarter levels");

@@ -1,6 +1,7 @@
 #include "v4_0/graph.hpp"
 
 #include <algorithm>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -113,20 +114,26 @@ namespace {
             for (uint32_t slot = 0; slot < 2; ++slot) {
                 current = slot;
                 previous = 1 - slot;
-                auto& passes = graph.slots.at(slot);
-                target = &passes.frame;
+                passes.clear();
+                virtuals.clear();
+                stage = Stage::Frame;
                 addPyramid();
                 for (uint32_t i = levels; i-- > 0;)
                     addFeatures(i);
-                target = &passes.overlay;
+                stage = Stage::Overlay;
                 addOverlay();
-                target = &passes.flow;
+                stage = Stage::Flow;
                 for (uint32_t i = levels; i-- > 0;)
                     addMotion(i);
+                summary = transients(2, level(2), ImageFormat::R16f);
                 add(403, { refined.at(0)[0], refined.at(0)[1], confidence.at(0)[0][1], confidence.at(0)[1][1] },
                     summary, frame, 64, 64);
-                target = &passes.generate;
+                stage = Stage::Generate;
                 addGenerate();
+                schedule();
+                assignImages();
+                const auto generate = std::ranges::find(passes, Stage::Generate, &Pass::stage);
+                graph.slots.at(slot) = { { passes.begin(), generate }, { generate, passes.end() } };
             }
             return std::move(graph);
         }
@@ -136,39 +143,97 @@ namespace {
             return { ceilShift(search.width, shift), ceilShift(search.height, shift) };
         }
 
-        ImageRef image(Size size, ImageFormat format, bool history = false) {
-            graph.images.push_back({ size.width, size.height, format, history });
+        // An image that keeps its contents until a later frame.
+        ImageRef history(Size size, ImageFormat format) {
+            graph.images.push_back({ size.width, size.height, format, true });
             return static_cast<ImageRef>(graph.images.size() - 1);
         }
 
-        Refs images(size_t count, Size size, ImageFormat format, bool history = false) {
+        Refs histories(size_t count, Size size, ImageFormat format) {
             Refs refs(count);
             for (auto& ref : refs)
-                ref = image(size, format, history);
+                ref = history(size, format);
+            return refs;
+        }
+
+        // What one pass hands to others of the same frame. assignImages() finds an image for it.
+        Refs transients(size_t count, Size size, ImageFormat format = ImageFormat::Rgba8) {
+            Refs refs(count);
+            for (auto& ref : refs) {
+                virtuals.push_back({ { size.width, size.height, format, false } });
+                ref = kFirstVirtual + static_cast<ImageRef>(virtuals.size() - 1);
+            }
             return refs;
         }
 
         void createImages(bool wideColor) {
-            colour = images(2, frame, wideColor ? ImageFormat::Rgba16f : ImageFormat::Rgba8, true);
-            for (uint32_t i = 0; i < levels; ++i)
-                pyramid.push_back(image(level(i), ImageFormat::Rgba8));
+            colour = histories(2, frame, wideColor ? ImageFormat::Rgba16f : ImageFormat::Rgba8);
             for (auto& slot : detail)
-                slot = images(2, level(1), ImageFormat::Rgba8, true);
-            overlay = image(level(1), ImageFormat::R8);
-            overlayHistory = image(level(1), ImageFormat::R16f, true);
-            summary = images(2, level(2), ImageFormat::R16f);
-            // Working images, one set per size, reused by every step that needs that size.
-            for (uint32_t j = 0; j < levels + 2; ++j)
-                work.push_back(images(j == 0 ? 6 : 8, level(j + 1), ImageFormat::Rgba8));
-            for (uint32_t i = 0; i < levels; ++i) {
-                const Size size = level(i + 2);
-                features.push_back({ images(4, size, ImageFormat::Rgba8, true),
-                                     images(4, size, ImageFormat::Rgba8, true) });
-                motion.push_back({ image(size, ImageFormat::Rg16f), image(size, ImageFormat::Rg16f) });
-                if (i < kRefinedLevels)
-                    refined.push_back({ image(size, ImageFormat::Rg16f), image(size, ImageFormat::Rg16f) });
-                confidence.push_back({ images(2, size, ImageFormat::R16f), images(2, size, ImageFormat::R16f) });
+                slot = histories(2, level(1), ImageFormat::Rgba8);
+            overlayHistory = history(level(1), ImageFormat::R16f);
+            for (uint32_t i = 0; i < levels; ++i)
+                features.push_back({ histories(4, level(i + 2), ImageFormat::Rgba8),
+                                     histories(4, level(i + 2), ImageFormat::Rgba8) });
+            motion.resize(levels);
+            refined.resize(kRefinedLevels);
+            confidence.resize(levels);
+        }
+
+        // Puts every pass into the first wave after everything it needs, and sorts by wave.
+        void schedule() {
+            std::map<ImageRef, uint32_t> written;
+            std::map<ImageRef, uint32_t> used;
+            uint32_t last = 0;
+            for (auto& pass : passes) {
+                if (pass.stage == Stage::Generate) {
+                    pass.wave = last + 1;
+                    continue;
+                }
+                uint32_t after = 0;
+                for (const ImageRef ref : pass.inputs)
+                    if (ref >= 0 && written.contains(ref)) after = std::max(after, written.at(ref));
+                for (const ImageRef ref : pass.outputs)
+                    if (ref >= 0 && used.contains(ref)) after = std::max(after, used.at(ref));
+                pass.wave = after + 1;
+                last = std::max(last, pass.wave);
+                for (const ImageRef ref : pass.inputs)
+                    if (ref >= 0) used[ref] = std::max(used[ref], pass.wave);
+                for (const ImageRef ref : pass.outputs)
+                    if (ref >= 0) used[ref] = written[ref] = pass.wave;
             }
+            std::ranges::stable_sort(passes, {}, &Pass::wave);
+        }
+
+        // Gives the transients images, reusing one once the waves that need it are over. Both slots get
+        // the same images: only one of them runs at a time.
+        void assignImages() {
+            for (const auto& pass : passes)
+                for (const auto* refs : { &pass.inputs, &pass.outputs })
+                    for (const ImageRef ref : *refs)
+                        if (ref >= kFirstVirtual) virtualImage(ref).lastWave = pass.wave;
+
+            // By image: the last wave that needs what is in it now.
+            std::vector<uint32_t> busyUntil(graph.images.size(), 0);
+            for (auto& pass : passes) {
+                for (ImageRef& ref : pass.outputs) {
+                    if (ref < kFirstVirtual) continue;
+                    auto& wanted = virtualImage(ref);
+                    size_t i = 0;
+                    while (i < graph.images.size() && (graph.images.at(i) != wanted.desc || busyUntil.at(i) >= pass.wave))
+                        ++i;
+                    if (i == graph.images.size()) {
+                        graph.images.push_back(wanted.desc);
+                        busyUntil.push_back(0);
+                    }
+                    // Also what nothing reads must not share the image with its own wave.
+                    busyUntil.at(i) = std::max(wanted.lastWave, pass.wave);
+                    wanted.image = static_cast<ImageRef>(i);
+                }
+            }
+            for (auto& pass : passes)
+                for (auto* refs : { &pass.inputs, &pass.outputs })
+                    for (ImageRef& ref : *refs)
+                        if (ref >= kFirstVirtual) ref = virtualImage(ref).image;
         }
 
         // Adds a pass that covers `size` with groups of the given size. Fewer images than the shader
@@ -179,11 +244,14 @@ namespace {
                 throw std::logic_error("LSFG 4.0: too many images for shader " + std::to_string(shader));
             in.resize(layout.inputs, kNone);
             out.resize(layout.outputs, kNone);
-            target->push_back({ shader, std::move(in), std::move(out),
+            passes.push_back({ shader, stage, 0, std::move(in), std::move(out),
                 groups(size.width, groupWidth), groups(size.height, groupHeight) });
         }
 
         void addPyramid() {
+            pyramid.clear();
+            for (uint32_t i = 0; i < levels; ++i)
+                pyramid.push_back(transients(1, level(i)).front());
             const uint32_t first = std::min(levels, kFirstPyramidOutputs);
             add(401, { kFrame }, concat({ { colour.at(current) }, range(pyramid, 0, first) }), frame, 64, 64);
             if (levels > kFirstPyramidOutputs) {
@@ -196,44 +264,42 @@ namespace {
         void addFeatures(uint32_t i) {
             const Size half = level(i + 1);
             const Size quarter = level(i + 2);
-            const auto& wide = work.at(i);
-            const auto& narrow = work.at(i + 1);
+            const Refs a = transients(2, half);
+            const Refs b = transients(2, half);
             // The finest level's features are also what the overlay mask compares, so they are kept.
-            const Refs mid = i == 0 ? detail.at(current) : range(wide, 4, 2);
+            const Refs mid = i == 0 ? detail.at(current) : transients(2, half);
+            const Refs c = transients(4, quarter);
+            const Refs d = transients(4, quarter);
 
-            add(416, { pyramid.at(i) }, range(wide, 0, 2), half, 8, 8);
-            add(417, range(wide, 0, 2), range(wide, 2, 2), half, 8, 8);
-            add(418, range(wide, 0, 4), mid, half, 8, 8);
-            add(419, mid, range(narrow, 0, 4), quarter, 8, 8);
-            add(420, concat({ mid, range(narrow, 0, 4) }), range(narrow, 4, 4), quarter, 8, 8);
-            add(421, range(narrow, 4, 4), features.at(i).at(current), quarter, 8, 8);
+            add(416, { pyramid.at(i) }, a, half, 8, 8);
+            add(417, a, b, half, 8, 8);
+            add(418, concat({ a, b }), mid, half, 8, 8);
+            add(419, mid, c, quarter, 8, 8);
+            add(420, concat({ mid, c }), d, quarter, 8, 8);
+            add(421, d, features.at(i).at(current), quarter, 8, 8);
         }
 
         void addOverlay() {
             const Size half = level(1);
             const Size quarter = level(2);
-            const Refs a = range(work.at(1), 0, 2);
-            const Refs b = range(work.at(1), 2, 2);
-            const Refs start = range(work.at(0), 0, 2);
+            const Refs start = transients(2, half);
+            const Refs a = transients(2, quarter);
+            const Refs b = transients(2, quarter);
+            const Refs c = transients(2, quarter);
+            overlay = transients(1, half, ImageFormat::R8).front();
 
             add(427, concat({ detail.at(previous), detail.at(current) }), start, half, 8, 8);
-            add(428, concat({ start, { overlayHistory } }), b, quarter, 8, 8);
-            add(429, b, a, quarter, 8, 8);
-            add(430, a, b, quarter, 8, 8);
-            add(431, b, { overlay, overlayHistory }, half, 8, 8);
+            add(428, concat({ start, { overlayHistory } }), a, quarter, 8, 8);
+            add(429, a, b, quarter, 8, 8);
+            add(430, b, c, quarter, 8, 8);
+            add(431, c, { overlay, overlayHistory }, half, 8, 8);
         }
 
         // One level of the motion search, coarse to fine. Direction 0 looks from the previous frame to
-        // the current one, direction 1 the other way round.
+        // the current one, direction 1 the other way round. The directions do not need each other, nor do
+        // the two motion estimates; the confidence needs both estimates of its direction.
         void addMotion(uint32_t i) {
             const Size size = level(i + 2);
-            const Size half = level(i + 3);
-            const auto& near = work.at(i + 1);
-            const auto& far = work.at(i + 2);
-            const Refs farA = range(far, 0, 4);
-            const Refs farB = range(far, 4, 4);
-            const Refs near4 = range(near, 0, 4);
-
             const auto& pair = features.at(i);
             const std::array<Refs, 2> matched{
                 concat({ pair.at(previous), pair.at(current) }),
@@ -243,43 +309,50 @@ namespace {
 
             for (size_t dir = 0; dir < 2; ++dir) {
                 const ImageRef coarser = coarsest ? kNone : motion.at(i + 1).at(dir);
-                addFlow(405, concat({ matched.at(dir), { coarser } }), range(near, 0, 3), size);
-                addFlow(406, range(near, 0, 3), farA, half);
-                addFlow(407, farA, farB, half);
-                addFlow(408, farB, farA, half);
-                addFlow(409, farA, farB, half);
-                addFlow(432, farB, near4, size);
-                addFlow(410, concat({ near4, { coarser } }), { motion.at(i).at(dir) }, size);
+                const Refs start = transients(3, size);
+                addFlow(405, concat({ matched.at(dir), { coarser } }), start, size);
+                const Refs end = addHalfSizeChain({ 406, 407, 408, 409 }, start, 4, i);
+                motion.at(i).at(dir) = transients(1, size, ImageFormat::Rg16f).front();
+                addFlow(410, concat({ end, { coarser } }), { motion.at(i).at(dir) }, size);
             }
 
             const bool refine = i < kRefinedLevels;
             for (size_t dir = 0; refine && dir < 2; ++dir) {
                 const ImageRef coarser = i + 1 == kRefinedLevels ? kNone : refined.at(i + 1).at(dir);
-                addFlow(411, concat({ matched.at(dir), { coarser } }), near4, size);
-                addFlow(412, near4, farA, half);
-                addFlow(413, farA, farB, half);
-                addFlow(414, farB, farA, half);
-                addFlow(432, farA, near4, size);
-                addFlow(415, concat({ near4, { coarser } }), { refined.at(i).at(dir) }, size);
+                const Refs start = transients(4, size);
+                addFlow(411, concat({ matched.at(dir), { coarser } }), start, size);
+                const Refs end = addHalfSizeChain({ 412, 413, 414 }, start, 4, i);
+                refined.at(i).at(dir) = transients(1, size, ImageFormat::Rg16f).front();
+                addFlow(415, concat({ end, { coarser } }), { refined.at(i).at(dir) }, size);
             }
 
-            const Refs near2 = range(near, 0, 2);
-            const Refs far01 = range(far, 0, 2);
-            const Refs far23 = range(far, 2, 2);
             for (size_t dir = 0; dir < 2; ++dir) {
+                const Refs start = transients(2, size);
                 addFlow(422, concat({ matched.at(dir),
-                    { motion.at(i).at(dir), refine ? refined.at(i).at(dir) : kNone } }), near2, size);
-                addFlow(423, near2, far01, half);
-                addFlow(424, far01, far23, half);
-                addFlow(425, far23, far01, half);
-                addFlow(432, far01, near2, size);
-                addFlow(426, coarsest ? near2 : concat({ near2, confidence.at(i + 1).at(dir) }),
+                    { motion.at(i).at(dir), refine ? refined.at(i).at(dir) : kNone } }), start, size);
+                const Refs end = addHalfSizeChain({ 423, 424, 425 }, start, 2, i);
+                confidence.at(i).at(dir) = transients(2, size, ImageFormat::R16f);
+                addFlow(426, coarsest ? end : concat({ end, confidence.at(i + 1).at(dir) }),
                     confidence.at(i).at(dir), size);
             }
         }
 
+        // Shaders that each read what the one before wrote, at half the size of level `i`'s motion, then
+        // the upsampling back to it.
+        Refs addHalfSizeChain(std::initializer_list<uint32_t> shaders, Refs refs, size_t count, uint32_t i) {
+            for (const uint32_t shader : shaders) {
+                const Refs out = transients(count, level(i + 3));
+                addFlow(shader, std::move(refs), out, level(i + 3));
+                refs = out;
+            }
+            const Refs out = transients(count, level(i + 2));
+            addFlow(432, std::move(refs), out, level(i + 2));
+            return out;
+        }
+
         void addFlow(uint32_t shader, Refs in, Refs out, Size size) {
-            add(shader, std::move(in), std::move(out), size, 8, 4);
+            // The dll's are 8x4: see widensWorkgroup().
+            add(shader, std::move(in), std::move(out), size, 8, 8);
         }
 
         void addGenerate() {
@@ -297,7 +370,18 @@ namespace {
         uint32_t current{0};
         uint32_t previous{1};
         Graph graph;
-        std::vector<Pass>* target{nullptr};
+
+        // Until assignImages(), refs from here on are indices into `virtuals`.
+        static constexpr ImageRef kFirstVirtual = 1 << 20;
+        struct Virtual {
+            ImageDesc desc;
+            uint32_t lastWave{0};
+            ImageRef image{kNone};
+        };
+        Virtual& virtualImage(ImageRef ref) { return virtuals.at(static_cast<size_t>(ref - kFirstVirtual)); }
+        std::vector<Virtual> virtuals; ///< of the slot being built
+        std::vector<Pass> passes;      ///< of the slot being built
+        Stage stage{};
 
         Refs colour;                                      // by slot
         Refs pyramid;                                     // by level
@@ -305,7 +389,6 @@ namespace {
         ImageRef overlay{kNone};
         ImageRef overlayHistory{kNone};
         Refs summary;
-        std::vector<Refs> work;                           // by size
         std::vector<std::array<Refs, 2>> features;        // by level, slot
         std::vector<std::array<ImageRef, 2>> motion;      // by level, direction
         std::vector<std::array<ImageRef, 2>> refined;     // by level, direction

@@ -580,7 +580,6 @@ namespace dxvk {
     Float32   = 4,
     Float64   = 5,
     Bool      = 6,
-    Float16   = 7,  ///< Bloodframe: only for min16float temps, see DxbcOptions::min16Float
   };
   
   

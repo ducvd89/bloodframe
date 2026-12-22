@@ -20,8 +20,13 @@ struct BindingOffsets {
   uint32_t setOffset{};
 };
 
-// Numbers the bindings of a translated shader from 0, in the order they are declared.
-static void remapBindings(dxvk::SpirvCodeBuffer& code) {
+std::vector<uint8_t> Extract::translateShader(std::vector<uint8_t> bytecode) {
+    // compile the shader
+    dxvk::DxbcReader reader(reinterpret_cast<const char*>(bytecode.data()), bytecode.size());
+    dxvk::DxbcModule module(reader);
+    const dxvk::DxbcModuleInfo info{};
+    auto code = module.compile(info, "CS");
+
     // find all bindings
     std::vector<BindingOffsets> bindingOffsets;
     std::vector<uint32_t> varIds;
@@ -62,32 +67,10 @@ static void remapBindings(dxvk::SpirvCodeBuffer& code) {
             code.data()[validBindings.at(i).bindingOffset] // NOLINT
                 = static_cast<uint8_t>(i);
     #pragma clang diagnostic pop
-}
-
-std::vector<uint8_t> Extract::translateShader(std::vector<uint8_t> bytecode) {
-    // compile the shader
-    dxvk::DxbcReader reader(reinterpret_cast<const char*>(bytecode.data()), bytecode.size());
-    dxvk::DxbcModule module(reader);
-    const dxvk::DxbcModuleInfo info{};
-    auto code = module.compile(info, "CS");
-
-    remapBindings(code);
 
     // return the new bytecode
     std::vector<uint8_t> spirvBytecode(code.size());
     std::copy_n(reinterpret_cast<uint8_t*>(code.data()),
         code.size(), spirvBytecode.data());
     return spirvBytecode;
-}
-
-std::vector<uint8_t> Extract::translateShaderMin16(std::vector<uint8_t> bytecode) {
-    dxvk::DxbcReader reader(reinterpret_cast<const char*>(bytecode.data()), bytecode.size());
-    dxvk::DxbcModule module(reader);
-    dxvk::DxbcModuleInfo options{};
-    options.options.min16Float = true;
-    auto code = module.compile(options, "CS");
-    remapBindings(code);
-
-    const auto* const bytes = reinterpret_cast<const uint8_t*>(code.data());
-    return { bytes, bytes + code.size() }; // NOLINT
 }

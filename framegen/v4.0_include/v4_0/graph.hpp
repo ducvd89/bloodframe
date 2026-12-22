@@ -3,8 +3,11 @@
 // Bloodframe: the pass graph of LSFG 4.0 as plain data, without Vulkan.
 //
 // It says which shader of the Lossless.dll runs when, on which images, and how large its dispatch is.
-// The order, sizes and formats were worked out by observing what the dll's own LSFG 4.0 code creates and
-// dispatches. context.cpp runs the graph; tests/lsfg4_graph_test.cpp checks it without a GPU.
+// The passes, sizes and formats were worked out by observing what the dll's own LSFG 4.0 code creates and
+// dispatches. The dll runs them one after the other on shared working images; here, passes that do not need
+// each other's results get images of their own and run side by side. Most passes are tiny, so waiting
+// between them costs a mobile GPU more than the passes do.
+// context.cpp runs the graph; tests/lsfg4_graph_test.cpp checks it without a GPU.
 
 #include <array>
 #include <cstddef>
@@ -47,8 +50,19 @@ namespace LSFG_4_0 {
     constexpr ImageRef kFrame = -2;  ///< the host's new real frame
     constexpr ImageRef kOutput = -3; ///< the host's generated frame
 
+    /// What a pass is for, and so when it is needed.
+    enum class Stage : uint8_t {
+        Frame,    ///< per real frame: its colour copy, pyramid and features
+        Overlay,  ///< per real frame: the mask of still overlays (it has a history)
+        Flow,     ///< per pair of real frames that something is generated between: motion both ways
+        Generate, ///< per generated frame: the only passes that depend on its time
+    };
+
     struct Pass {
         uint32_t shader{};
+        Stage stage{};
+        /// Passes of one wave do not need each other; they need nothing of a later wave.
+        uint32_t wave{};
         std::vector<ImageRef> inputs;
         std::vector<ImageRef> outputs;
         uint32_t groupsX{};
@@ -58,10 +72,9 @@ namespace LSFG_4_0 {
     /// The passes with one of the two history slots as the current one. Real frames alternate between
     /// the slots, so the other slot always holds the previous frame.
     struct SlotPasses {
-        std::vector<Pass> frame;    ///< per real frame: its colour copy, pyramid and features
-        std::vector<Pass> overlay;  ///< per real frame: the mask of still overlays (it has a history)
-        std::vector<Pass> flow;     ///< per pair of real frames: motion both ways
-        std::vector<Pass> generate; ///< per generated frame: the only passes that depend on its time
+        /// The frame, overlay and flow passes by wave. Leaving out the later stages is fine.
+        std::vector<Pass> analysis;
+        std::vector<Pass> generate;
     };
 
     struct Graph {

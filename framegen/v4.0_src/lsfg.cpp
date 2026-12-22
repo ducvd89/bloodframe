@@ -3,6 +3,7 @@
 
 #include "lsfg_4_0.hpp"
 #include "v4_0/context.hpp"
+#include "v4_0/shader.hpp"
 #include "common/exception.hpp"
 #include "common/utils.hpp"
 #include "core/commandpool.hpp"
@@ -73,9 +74,14 @@ namespace {
 
     std::vector<uint8_t> loadByName(
             const std::function<std::vector<uint8_t>(uint32_t)>& loader, const std::string& name) {
-        for (uint32_t id = LSFG_4_0::kFirstShader; id <= LSFG_4_0::kLastShader; ++id)
-            if (LSFG_4_0::shaderName(id) == name)
-                return loader(id);
+        for (uint32_t id = LSFG_4_0::kFirstShader; id <= LSFG_4_0::kLastShader; ++id) {
+            if (LSFG_4_0::shaderName(id) != name)
+                continue;
+            auto spirv = loader(id);
+            if (LSFG_4_0::widensWorkgroup(id))
+                LSFG_4_0::widenWorkgroup(spirv);
+            return spirv;
+        }
         throw std::invalid_argument("LSFG 4.0: unknown shader " + name);
     }
 

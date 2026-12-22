@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <utility>
 
@@ -124,10 +125,12 @@ namespace {
             barrier();
         }
 
+        /// Runs the steps up to a stage.
         template<typename Step>
-        void run(const std::vector<Step>& steps) {
+        void run(const std::vector<Step>& steps, Stage last) {
             for (const auto& step : steps)
-                run(step);
+                if (step.pass->stage <= last)
+                    run(step);
         }
 
         template<typename Step>
@@ -257,9 +260,8 @@ void Context::build(Vulkan& vk) {
     for (size_t slot = 0; slot < 2; ++slot) {
         const auto& passes = this->graph.slots.at(slot);
         auto& steps = this->slots.at(slot);
-        steps.frame = this->makeSteps(vk, passes.frame, slot);
-        steps.overlay = this->makeSteps(vk, passes.overlay, slot);
-        steps.flow = this->makeSteps(vk, passes.flow, slot);
+        for (const auto& pass : passes.analysis)
+            steps.analysis.push_back(this->makeStep(vk, pass, &this->inputs.at(slot), nullptr, &this->frameConstants));
         for (const auto& constantsRow : this->generateConstants) {
             auto& row = steps.generate.emplace_back();
             for (size_t i = 0; i < constantsRow.size(); ++i)
@@ -267,7 +269,8 @@ void Context::build(Vulkan& vk) {
                     &this->outputs.at(i), &constantsRow.at(i)));
         }
     }
-    this->seed = this->slots.at(1).frame;
+    std::ranges::copy_if(this->slots.at(1).analysis, std::back_inserter(this->seed),
+        [](const Step& step) { return step.pass->stage == Stage::Frame; });
     this->seed.front() = this->makeStep(vk, *this->seed.front().pass,
         &this->inputs.at(0), nullptr, &this->frameConstants);
 
@@ -276,14 +279,6 @@ void Context::build(Vulkan& vk) {
         batch.generation.resize(this->outputs.size());
         batch.outSemaphores.resize(this->outputs.size());
     }
-}
-
-std::vector<Context::Step> Context::makeSteps(Vulkan& vk, const std::vector<Pass>& passes, size_t slot) {
-    std::vector<Step> steps;
-    steps.reserve(passes.size());
-    for (const auto& pass : passes)
-        steps.push_back(this->makeStep(vk, pass, &this->inputs.at(slot), nullptr, &this->frameConstants));
-    return steps;
 }
 
 Context::Step Context::makeStep(Vulkan& vk, const Pass& pass, const Core::Image* frame,
@@ -445,11 +440,8 @@ LSFG::AndroidFrameSyncFds Context::present(Vulkan& vk, int inSem, size_t count, 
         // Nothing came before the first frame: it is its own predecessor, so what is generated is that
         // frame (the overlay mask finds all of it still).
         if (this->frameIndex == 0)
-            passes.run(this->seed);
-        passes.run(steps.frame);
-        passes.run(steps.overlay);
-        if (count > 0)
-            passes.run(steps.flow);
+            passes.run(this->seed, Stage::Frame);
+        passes.run(steps.analysis, count > 0 ? Stage::Flow : Stage::Overlay);
     }
     this->recordReleaseInput(vk, batch.analysis, slot);
     batch.analysis.end();

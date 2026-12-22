@@ -67,7 +67,8 @@ if(BUILD_TESTING)
 
     add_executable(lsfg4-graph-test
         tests/lsfg4_graph_test.cpp
-        v4.0_src/graph.cpp)
+        v4.0_src/graph.cpp
+        v4.0_src/shader.cpp)
     set_target_properties(lsfg4-graph-test PROPERTIES
         CXX_STANDARD 20
         CXX_STANDARD_REQUIRED ON)

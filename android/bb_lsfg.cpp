@@ -19,7 +19,6 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
-#include <stdexcept>
 #include <string>
 #include <vector>
 #include <unistd.h>
@@ -55,14 +54,6 @@ std::string g_unavailable[3];
 std::string g_driver_failure[3];
 std::string g_reason; // what bb_lsfg_precision reports: why this set runs
 const char* const SetNames[3] = {"FP16 SPIR-V", "FP32 SPIR-V", "DXBC (translated)"};
-// LSFG 4.0 has the DXBC set only, and that one marks what may run in half precision: whether the
-// translation makes use of it, and why it cannot on this driver (kept like g_driver_failure).
-bool g_lsfg4_half = false;
-std::string g_lsfg4_half_failure;
-
-bool runs_half() {
-    return g_backend == BB_LSFG_BACKEND_LSFG4 ? g_lsfg4_half : g_set == SetFp16Spirv;
-}
 
 void set_error(char* err, size_t len, const std::string& message) {
     __android_log_print(ANDROID_LOG_WARN, "bb_lsfg", "%s", message.c_str());
@@ -106,12 +97,9 @@ void pick_set() {
 // device exists: start_runtime()).
 void choose_shaders() {
     if (g_backend == BB_LSFG_BACKEND_LSFG4) {
+        // LSFG 4.0 is in the dll as DXBC only, so there is nothing to choose or to fall back from.
         g_set = SetDxbc;
-        const std::string full = g_fp16_requested ? g_lsfg4_half_failure : "turned off in the settings";
-        g_lsfg4_half = full.empty();
-        g_reason = g_lsfg4_half ? "half precision where the LSFG 4.0 shaders allow it" : "FP16: " + full;
-        __android_log_print(ANDROID_LOG_INFO, "bb_lsfg", "Bloodframe: LSFG 4.0 shaders %s (%s)",
-                            g_lsfg4_half ? "FP16" : "FP32", g_reason.c_str());
+        g_reason = "the Lossless.dll has the LSFG 4.0 shaders only as DXBC";
         return;
     }
     g_unavailable[SetFp16Spirv] = g_fp16_requested ? BbSpirv::Prepare(BbSpirv::Set::Half)
@@ -130,11 +118,6 @@ void choose_shaders() {
 // rest of the process (the host logs the reason it gets from bb_lsfg_precision; this is the library's
 // own line).
 void demote(const std::string& why) {
-    if (g_backend == BB_LSFG_BACKEND_LSFG4) {
-        g_lsfg4_half_failure = why;
-        choose_shaders();
-        return;
-    }
     g_unavailable[g_set] = why;
     g_driver_failure[g_set] = why;
     pick_set();
@@ -159,11 +142,10 @@ void initialize_runtime() {
     const float inverse_scale = 1.0F / g_config.flow_scale;
     const auto count = static_cast<uint64_t>(g_config.generation_count);
     // The device enables shaderFloat16 only when the half-precision shaders are going to use it.
-    LSFG::setShaderFloat16Requested(runs_half());
+    LSFG::setShaderFloat16Requested(g_set == SetFp16Spirv);
     if (g_backend == BB_LSFG_BACKEND_LSFG4) {
         LSFG_4_0::initialize(identity, format, hdr, g_config.flow_scale, count, [](uint32_t id) {
-            return g_lsfg4_half ? Extract::translateShaderMin16(Extract::getResource(id))
-                                : Extract::translateShader(Extract::getResource(id));
+            return Extract::translateShader(Extract::getResource(id));
         });
         g_diag = LSFG_4_0::getBackendDiagnostics();
     } else if (g_performance) {
@@ -189,10 +171,9 @@ void finalize_runtime() {
 // context was deleted the runtime is gone and this builds it again (instance, device, pools).
 void start_runtime() {
     initialize_runtime();
-    if (runs_half() && !g_diag.supportDecision.fp16) {
+    if (g_set == SetFp16Spirv && !g_diag.supportDecision.fp16) {
         // The shaders are chosen before the device exists: this GPU or driver has no shaderFloat16, so
-        // the same runtime again with the next set (the shader pool keeps what it loaded), or for
-        // LSFG 4.0 in full precision.
+        // the same runtime again with the next set (the shader pool keeps what it loaded).
         finalize_runtime();
         demote("the GPU driver does not support shaderFloat16");
         initialize_runtime();
@@ -333,16 +314,11 @@ int bb_lsfg_create_context(struct AHardwareBuffer* in0, struct AHardwareBuffer* 
                 return make();
             } catch (const std::exception& e) {
                 // The shaders are compiled with the context: the driver may refuse a set. The next one
-                // from here on; the DXBC translation is the last, its failure is the caller's. LSFG 4.0
-                // tries that in half and then in full precision, unless the buffers are the problem.
-                if (g_set == SetDxbc && !runs_half()) {
+                // from here on; the DXBC translation is the last, its failure is the caller's.
+                if (g_set == SetDxbc) {
                     throw;
                 }
-                if (g_backend == BB_LSFG_BACKEND_LSFG4 && dynamic_cast<const std::invalid_argument*>(&e) != nullptr) {
-                    throw;
-                }
-                demote(std::string("the context failed to build with the ") +
-                       (g_backend == BB_LSFG_BACKEND_LSFG4 ? "half-precision" : SetNames[g_set]) + " shaders: " +
+                demote(std::string("the context failed to build with the ") + SetNames[g_set] + " shaders: " +
                        e.what());
             }
             finalize_runtime();
@@ -461,7 +437,7 @@ int bb_lsfg_precision(char* reason, size_t len) {
     if (!g_initialized) return 0;
     // MAKO: 1 means Bloodframe's analysis passes run FP16; the released blend is FP32 either way.
     if (g_backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL) return BbMako::half() ? 1 : 0;
-    return runs_half() ? 1 : 0;
+    return g_set == SetFp16Spirv ? 1 : 0;
 }
 
 int bb_lsfg_shader_set(char* reason, size_t len) {
@@ -470,7 +446,6 @@ int bb_lsfg_shader_set(char* reason, size_t len) {
         std::snprintf(reason, len, "%s", current_reason().c_str());
     }
     if (!g_initialized) return -1;
-    if (g_backend == BB_LSFG_BACKEND_LSFG4) return runs_half() ? BB_LSFG_SET_FP16_DXBC : BB_LSFG_SET_FP32_DXBC;
     if (g_backend != BB_LSFG_BACKEND_MAKO_EXPERIMENTAL) return static_cast<int>(g_set);
     // A host that started through the legacy init knows sets 0..2 only and would name any other
     // value "DXBC (translated)". The blend, most of the work, is full-precision SPIR-V; the reason
@@ -507,7 +482,7 @@ int bb_lsfg_diagnostics(char* buf, size_t len) {
                   LSFG::ahbInputCopyRequired(d.ahbTransportMode) ? 1 : 0,
                   LSFG::ahbOutputCopyRequired(d.ahbTransportMode) ? 1 : 0, d.vulkanPath.c_str(),
                   d.synchronizationPath.c_str(), d.spirvTargetVersion, d.externalSemaphoreSyncFd ? 1 : 0,
-                  d.externalSemaphoreOpaqueFd ? 1 : 0, runs_half() ? "fp16" : "fp32", SetNames[g_set],
+                  d.externalSemaphoreOpaqueFd ? 1 : 0, g_set == SetFp16Spirv ? "fp16" : "fp32", SetNames[g_set],
                   d.supportDecision.nullDescriptor ? 1 : 0);
     return 0;
 }

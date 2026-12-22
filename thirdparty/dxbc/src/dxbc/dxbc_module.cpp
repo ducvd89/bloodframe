@@ -54,7 +54,6 @@ namespace dxvk {
       m_psgnChunk, analysisInfo);
     
     this->runAnalyzer(analyzer, m_shexChunk->slice());
-    analyzer.finalize();
 
     m_bindings = std::make_optional(analysisInfo.bindings);
     

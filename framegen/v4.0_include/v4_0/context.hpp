@@ -86,7 +86,7 @@ namespace LSFG_4_0 {
         };
 
         struct SlotSteps {
-            std::vector<Step> frame, overlay, flow;
+            std::vector<Step> analysis; ///< of the graph's slot, in its order
             /// [generated frames of the present - 1][generated frame]
             std::vector<std::vector<Step>> generate;
         };
@@ -105,7 +105,6 @@ namespace LSFG_4_0 {
         void build(LSFG::Vulkan& vk);
         Step makeStep(LSFG::Vulkan& vk, const Pass& pass, const LSFG::Core::Image* frame,
             const LSFG::Core::Image* output, const LSFG::Core::Buffer* constants);
-        std::vector<Step> makeSteps(LSFG::Vulkan& vk, const std::vector<Pass>& passes, size_t slot);
         void recordInitialization(const LSFG::Core::CommandBuffer& buffer);
         void recordAcquireInput(LSFG::Vulkan& vk, const LSFG::Core::CommandBuffer& buffer, size_t slot);
         void recordReleaseInput(LSFG::Vulkan& vk, const LSFG::Core::CommandBuffer& buffer, size_t slot);

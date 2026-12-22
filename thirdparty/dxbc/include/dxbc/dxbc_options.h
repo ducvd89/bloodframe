@@ -69,10 +69,6 @@ namespace dxvk {
 
     /// Minimum storage buffer alignment
     VkDeviceSize minSsboAlignment = 0;
-
-    /// Bloodframe: run the arithmetic that the shader marks as min16float
-    /// in 16 bits. Requires the shaderFloat16 device feature.
-    bool min16Float = false;
   };
   
 }

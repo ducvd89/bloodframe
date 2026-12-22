@@ -232,8 +232,6 @@ namespace dxvk {
         // value of a source operand during the load operation
         case DxbcOperandExt::OperandModifier:
           reg.modifiers = bit::extract(token, 6, 13);
-          // Bloodframe: 1 is D3D11_SB_OPERAND_MIN_PRECISION_FLOAT_16
-          reg.min16Float = bit::extract(token, 14, 16) == 1;
           break;
         
         default:
@@ -318,7 +316,6 @@ namespace dxvk {
     reg.type            = static_cast<DxbcOperandType>(bit::extract(token, 12, 19));
     reg.dataType        = type;
     reg.modifiers       = 0;
-    reg.min16Float      = false;
     reg.idxDim          = 0;
     
     for (uint32_t i = 0; i < DxbcMaxRegIndexDim; i++) {

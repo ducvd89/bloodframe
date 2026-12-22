@@ -7,13 +7,13 @@ files, so the host keeps its own presentation.
 
 Three backends sit behind the same C API:
 
-| | **LSFG 3.1** | **LSFG 4.0 (new in 2.1.0, not yet run on a phone)** | **MAKO-FG (experimental, new in 2.0)** |
+| | **LSFG 3.1** | **LSFG 4.0 (new in 2.1.0)** | **MAKO-FG (experimental, new in 2.0)** |
 |---|---|---|---|
 | Model | Lossless Scaling Frame Generation 3.1 | Lossless Scaling Frame Generation 4.0 | MAKO-FG V1.24 learned blend + Bloodframe's own motion estimation |
 | Needs | Your own `Lossless.dll` (Lossless Scaling, Steam app 993090) | The same, from Lossless Scaling 3.3 or newer | The MAKO-FG V1.24 model files (downloaded separately, SHA-256 checked) |
 | Init | `bb_lsfg_init` | `bb_lsfg_init_v2` with `BB_LSFG_BACKEND_LSFG4` | `bb_lsfg_init_v2` with `BB_LSFG_BACKEND_MAKO_EXPERIMENTAL` |
 | Formats | RGBA8, RGBA16F | RGBA8, RGBA16F | RGBA8 (SDR) only |
-| Precision | FP16 or FP32 SPIR-V from the dll; DXBC translation as the last resort | FP16 or FP32, translated from the dll's DXBC | FP16 motion analysis, FP32 blend |
+| Precision | FP16 or FP32 SPIR-V from the dll; DXBC translation as the last resort | FP32, translated from the dll's DXBC | FP16 motion analysis, FP32 blend |
 | Licence of what it runs | Your Lossless Scaling licence | Your Lossless Scaling licence | CC BY-NC 4.0, non-commercial only |
 
 No backend's model is in this repository or in its builds.
@@ -23,6 +23,7 @@ No backend's model is in this repository or in its builds.
 | Device | Backend | Result |
 |---|---|---|
 | AYN Thor (Snapdragon 8 Gen 2, Adreno 740, Turnip 26.3.0) | LSFG, FP16 | 2× at about 34 real + 34 generated frames/s |
+| AYN Thor (Snapdragon 8 Gen 2, Adreno 740, Turnip Gen8 V41) | LSFG 4.0, FP32, sync files | Picture OK in two games (an earlier build, in FP16). In a benchmark, about 10 ms GPU per real frame for 2× at 1920×1080, flow scale 0.65, at the full 680 MHz; see [its cost](#the-lsfg-40-backend) |
 | AYN Thor (Snapdragon 8 Gen 2, Adreno 740, Turnip Gen8 V39) | MAKO-FG, `fp16-motion/fp32-blend`, sync files | 2× at 33–34 real + 33–34 generated frames/s at 1920×1080; about 4 ms GPU per real frame; real frames ready about 29 ms after the flip; no CPU waits |
 | Oppo Find N5 (Snapdragon 8 Elite, Adreno 830, Turnip Gen8) | LSFG, FP16 and FP32 SPIR-V | Clean. FP16 fixed a ghosting bug (10–40% of generated frames doubled) that the older DXBC translation path had on this GPU |
 
@@ -108,10 +109,20 @@ original licence. Host integration, the sync contract and limitations are in
   pyramid. Each generated frame is then a single pass, so 3× and 4× cost little more than 2×. A mask of still
   overlays keeps the HUD in place.
 - **One model.** `performance` is ignored: the dll has one LSFG 4.0 model, and only as DXBC.
-- **`fp16=1`** runs in half precision what the shaders themselves mark as safe for it (`min16float`): about 88%
-  of the instructions, in 27 of the 32 shaders. The rest, such as the pass that puts the generated frame
-  together, stays FP32. Without `shaderFloat16`, or when the driver rejects the shaders, everything runs in
-  FP32. On a desktop GPU the generated frames were within 0.4 dB of FP32.
+- **`fp16` is ignored**, everything runs in FP32. The shaders do mark what may run in half precision, but on an
+  Adreno 740 with Turnip the large ones took two to three times longer that way.
+- **Cost.** More than the light LSFG 3.1 model, which `performance=1` selects, but less than the full one. GPU time
+  per real frame on an Adreno 740 with Turnip, 2× at 1920×1080 in RGBA16F, worked out for its full 680 MHz:
+
+  | Model | Flow scale | GPU time |
+  |---|---|---|
+  | LSFG 3.1, light | 0.65 | 3.8 ms |
+  | LSFG 3.1, full | 0.65 | 11.6 ms |
+  | LSFG 4.0 | 0.65 | 10 ms |
+  | LSFG 4.0 | 0.5 | 8.0 ms |
+  | LSFG 4.0 | 0.35 | 6.4 ms |
+  | LSFG 4.0 | 0.25 | 5.7 ms |
+
 - **`flow_scale`** sets the resolution of the motion search, as for 3.1. The shorter side of the frames times
   the flow scale must be at least 17 pixels.
 - **Memory:** about 63 MB of images at 1920×1080 with flow scale 1.0, 28 MB with 0.5.
@@ -124,7 +135,7 @@ without a GPU or the dll. On a phone, configure with `-DBLOODFRAME_BUILD_SMOKE=O
 
     LD_LIBRARY_PATH=. ./bloodframe-lsfg4-smoke ./Lossless.dll
 
-It runs in FP32 and then in FP16, with the time of each frame.
+It prints the time of each frame.
 
 ## C API
 
