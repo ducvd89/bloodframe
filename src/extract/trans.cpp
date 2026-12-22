@@ -20,11 +20,12 @@ struct BindingOffsets {
   uint32_t setOffset{};
 };
 
-std::vector<uint8_t> Extract::translateShader(std::vector<uint8_t> bytecode) {
+std::vector<uint8_t> Extract::translateShader(std::vector<uint8_t> bytecode, bool halfPrecision) {
     // compile the shader
     dxvk::DxbcReader reader(reinterpret_cast<const char*>(bytecode.data()), bytecode.size());
     dxvk::DxbcModule module(reader);
-    const dxvk::DxbcModuleInfo info{};
+    dxvk::DxbcModuleInfo info{};
+    info.options.min16Float = halfPrecision;
     auto code = module.compile(info, "CS");
 
     // find all bindings

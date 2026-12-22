@@ -156,6 +156,9 @@ namespace dxvk {
     uint32_t constu64(
             uint64_t                v);
     
+    uint32_t constf16(
+            float                   v);
+    
     uint32_t constf32(
             float                   v);
     

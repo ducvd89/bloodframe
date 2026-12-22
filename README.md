@@ -13,7 +13,7 @@ Three backends sit behind the same C API:
 | Needs | Your own `Lossless.dll` (Lossless Scaling, Steam app 993090) | The same, from Lossless Scaling 3.3 or newer | The MAKO-FG V1.24 model files (downloaded separately, SHA-256 checked) |
 | Init | `bb_lsfg_init` | `bb_lsfg_init_v2` with `BB_LSFG_BACKEND_LSFG4` | `bb_lsfg_init_v2` with `BB_LSFG_BACKEND_MAKO_EXPERIMENTAL` |
 | Formats | RGBA8, RGBA16F | RGBA8, RGBA16F | RGBA8 (SDR) only |
-| Precision | FP16 or FP32 SPIR-V from the dll; DXBC translation as the last resort | FP32, translated from the dll's DXBC | FP16 motion analysis, FP32 blend |
+| Precision | FP16 or FP32 SPIR-V from the dll; DXBC translation as the last resort | FP16 or FP32, translated from the dll's DXBC | FP16 motion analysis, FP32 blend |
 | Licence of what it runs | Your Lossless Scaling licence | Your Lossless Scaling licence | CC BY-NC 4.0, non-commercial only |
 
 No backend's model is in this repository or in its builds.
@@ -107,7 +107,11 @@ original licence. Host integration, the sync contract and limitations are in
 - **How a frame is made.** Motion between two real frames is searched once, in both directions, over an image
   pyramid. Each generated frame is then a single pass, so 3× and 4× cost little more than 2×. A mask of still
   overlays keeps the HUD in place.
-- **One model.** `performance` and `fp16` are ignored: the dll has one LSFG 4.0 model, and only as DXBC.
+- **One model.** `performance` is ignored: the dll has one LSFG 4.0 model, and only as DXBC.
+- **`fp16=1`** runs in half precision what the shaders themselves mark as safe for it (`min16float`): about 88%
+  of the instructions, in 27 of the 32 shaders. The rest, such as the pass that puts the generated frame
+  together, stays FP32. Without `shaderFloat16`, or when the driver rejects the shaders, everything runs in
+  FP32. On a desktop GPU the generated frames were within 0.4 dB of FP32.
 - **`flow_scale`** sets the resolution of the motion search, as for 3.1. The shorter side of the frames times
   the flow scale must be at least 17 pixels.
 - **Memory:** about 63 MB of images at 1920×1080 with flow scale 1.0, 28 MB with 0.5.
@@ -119,6 +123,8 @@ without a GPU or the dll. On a phone, configure with `-DBLOODFRAME_BUILD_SMOKE=O
 `bloodframe-lsfg4-smoke`, and run it next to `libbloodframe.so`, `libc++_shared.so` and your dll:
 
     LD_LIBRARY_PATH=. ./bloodframe-lsfg4-smoke ./Lossless.dll
+
+It runs in FP32 and then in FP16, with the time of each frame.
 
 ## C API
 

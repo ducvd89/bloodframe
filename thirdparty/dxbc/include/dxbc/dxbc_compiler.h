@@ -437,6 +437,10 @@ namespace dxvk {
     // Temporary r# vector registers with immediate
     // indexing, and x# vector array registers.
     std::vector<uint32_t> m_rRegs;
+    
+    // Bloodframe: the same for min16float temps, which are vec4<f16>.
+    // The analyzer made sure that no value moves between the two sets.
+    std::vector<uint32_t> m_rRegsMin16;
     std::vector<DxbcXreg> m_xRegs;
     
     /////////////////////////////////////////////
@@ -847,6 +851,10 @@ namespace dxvk {
     // Constant building methods. These are used to
     // generate constant vectors that store the same
     // value in each component.
+    DxbcRegisterValue emitBuildConstVecf16(
+      const std::array<float, 4>&   values,
+      const DxbcRegMask&            writeMask);
+    
     DxbcRegisterValue emitBuildConstVecf32(
             float                   x,
             float                   y,
@@ -956,6 +964,9 @@ namespace dxvk {
     
     ////////////////////////
     // Address load methods
+    bool isMin16Temp(
+      const DxbcRegister&           operand) const;
+    
     DxbcRegisterPointer emitGetTempPtr(
       const DxbcRegister&           operand);
     
@@ -1034,6 +1045,15 @@ namespace dxvk {
       const DxbcRegister&           reg);
     
     DxbcRegisterValue emitConstantBufferLoad(
+      const DxbcRegister&           reg,
+            DxbcRegMask             writeMask);
+    
+    // Bloodframe: whether an instruction can run in 16 bits, that is, no
+    // operand has 32-bit precision. Its operands are then loaded as f16.
+    bool isMin16Instruction(
+      const DxbcShaderInstruction&  ins) const;
+    
+    DxbcRegisterValue emitRegisterLoadMin16(
       const DxbcRegister&           reg,
             DxbcRegMask             writeMask);
     

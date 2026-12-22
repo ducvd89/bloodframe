@@ -12,7 +12,8 @@ namespace dxvk {
   : m_isgn    (isgn),
     m_osgn    (osgn),
     m_psgn    (psgn),
-    m_analysis(&analysis) {
+    m_analysis(&analysis),
+    m_trackTemps(moduleInfo.options.min16Float) {
     // Get number of clipping and culling planes from the
     // input and output signatures. We will need this to
     // declare the shader input and output interfaces.
@@ -26,7 +27,144 @@ namespace dxvk {
   }
   
   
+  void DxbcAnalyzer::finalize() {
+    m_analysis->usesMin16Float = m_tempsMin16 && !m_tempsMixed;
+  }
+
+
+  void DxbcAnalyzer::trackTemps(const DxbcShaderInstruction& ins) {
+    // Operand components that the instruction reads. The swizzles
+    // of component-wise instructions have meaningless entries for
+    // the components that are not written.
+    DxbcRegMask readMask(true, true, true, true);
+
+    switch (ins.opClass) {
+      case DxbcInstClass::VectorAlu:
+      case DxbcInstClass::VectorCmov:
+      case DxbcInstClass::VectorCmp:
+      case DxbcInstClass::VectorShift:
+        if (ins.dst[0].dataType != DxbcScalarType::Float64
+         && ins.src[0].dataType != DxbcScalarType::Float64)
+          readMask = ins.dst[0].mask;
+        break;
+
+      case DxbcInstClass::VectorDot:
+        readMask = DxbcRegMask(true, true,
+          ins.op >= DxbcOpcode::Dp3,
+          ins.op >= DxbcOpcode::Dp4);
+        break;
+
+      default:
+        break;
+    }
+
+    for (uint32_t i = 0; i < ins.srcCount; i++)
+      trackTempRead(ins.src[i], readMask);
+
+    for (uint32_t i = 0; i < ins.dstCount; i++)
+      trackTempWrite(ins.dst[i]);
+
+    if (ins.opClass != DxbcInstClass::ControlFlow)
+      return;
+
+    switch (ins.op) {
+      case DxbcOpcode::If:
+        m_tempBranches.push_back({ m_temps, { }, false });
+        break;
+
+      case DxbcOpcode::Else:
+        if (!m_tempBranches.empty()) {
+          TempBranch& branch = m_tempBranches.back();
+          branch.hasElse = true;
+          branch.ifEnd = std::move(m_temps);
+          m_temps = branch.before;
+        }
+        break;
+
+      case DxbcOpcode::EndIf:
+        if (!m_tempBranches.empty()) {
+          TempBranch& branch = m_tempBranches.back();
+          mergeTemps(m_temps, branch.hasElse ? branch.ifEnd : branch.before);
+          m_tempBranches.pop_back();
+        }
+        break;
+
+      case DxbcOpcode::Ret:
+      case DxbcOpcode::Retc:
+      case DxbcOpcode::Discard:
+        break;
+
+      default:
+        // Loops, switches and subroutines are not followed
+        m_tempsMixed = true;
+        break;
+    }
+  }
+
+
+  void DxbcAnalyzer::trackTempRead(const DxbcRegister& reg, DxbcRegMask mask) {
+    trackTempIndices(reg);
+
+    if (reg.type != DxbcOperandType::Temp)
+      return;
+
+    const uint32_t index = reg.idx[0].offset;
+    const uint8_t expected = isMin16FloatTemp(reg) ? TempFloat16 : TempFloat32;
+
+    if (index >= m_temps.size())
+      return;
+
+    for (uint32_t i = 0; i < 4; i++) {
+      if (mask[i] && (m_temps[index][reg.swizzle[i]] & ~expected))
+        m_tempsMixed = true;
+    }
+  }
+
+
+  void DxbcAnalyzer::trackTempWrite(const DxbcRegister& reg) {
+    trackTempIndices(reg);
+
+    if (reg.type != DxbcOperandType::Temp)
+      return;
+
+    const uint32_t index = reg.idx[0].offset;
+    const bool min16 = isMin16FloatTemp(reg);
+
+    if (index >= m_temps.size())
+      m_temps.resize(index + 1);
+
+    for (uint32_t i = 0; i < 4; i++) {
+      if (reg.mask[i])
+        m_temps[index][i] = min16 ? TempFloat16 : TempFloat32;
+    }
+
+    m_tempsMin16 |= min16;
+  }
+
+
+  void DxbcAnalyzer::trackTempIndices(const DxbcRegister& reg) {
+    for (uint32_t i = 0; i < reg.idxDim; i++) {
+      if (reg.idx[i].relReg)
+        trackTempRead(*reg.idx[i].relReg, DxbcRegMask(true, false, false, false));
+    }
+  }
+
+
+  void DxbcAnalyzer::mergeTemps(TempState& dst, const TempState& src) {
+    if (dst.size() < src.size())
+      dst.resize(src.size());
+
+    for (size_t i = 0; i < src.size(); i++) {
+      for (uint32_t j = 0; j < 4; j++)
+        dst[i][j] |= src[i][j];
+    }
+  }
+
+
   void DxbcAnalyzer::processInstruction(const DxbcShaderInstruction& ins) {
+    if (m_trackTemps)
+      trackTemps(ins);
+
     switch (ins.opClass) {
       case DxbcInstClass::Atomic: {
         const uint32_t operandId = ins.dstCount - 1;

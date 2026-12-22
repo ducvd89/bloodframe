@@ -245,6 +245,9 @@ namespace dxvk {
     DxbcRegSwizzle        swizzle;
     DxbcRegModifiers      modifiers;
     
+    // Bloodframe: the shader allows min16float precision for this operand
+    bool                  min16Float;
+    
     union {
       uint32_t            u32_4[4];
       uint32_t            u32_1;

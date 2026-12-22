@@ -1605,11 +1605,16 @@ namespace dxvk {
   void DxbcCompiler::emitVectorAlu(const DxbcShaderInstruction& ins) {
     std::array<DxbcRegisterValue, DxbcMaxOperandCount> src;
     
-    for (uint32_t i = 0; i < ins.srcCount; i++)
-      src.at(i) = emitRegisterLoad(ins.src[i], ins.dst[0].mask);
+    const bool min16 = isMin16Instruction(ins);
+    
+    for (uint32_t i = 0; i < ins.srcCount; i++) {
+      src.at(i) = min16
+        ? emitRegisterLoadMin16(ins.src[i], ins.dst[0].mask)
+        : emitRegisterLoad(ins.src[i], ins.dst[0].mask);
+    }
     
     DxbcRegisterValue dst;
-    dst.type.ctype  = ins.dst[0].dataType;
+    dst.type.ctype  = min16 ? DxbcScalarType::Float16 : ins.dst[0].dataType;
     dst.type.ccount = ins.dst[0].mask.popCount();
 
     if (isDoubleType(ins.dst[0].dataType))
@@ -2071,21 +2076,32 @@ namespace dxvk {
       ins.op >= DxbcOpcode::Dp3,
       ins.op >= DxbcOpcode::Dp4);
     
+    const bool min16 = isMin16Instruction(ins);
+    
     const std::array<DxbcRegisterValue, 2> src = {
-      emitRegisterLoad(ins.src[0], srcMask),
-      emitRegisterLoad(ins.src[1], srcMask),
+      min16 ? emitRegisterLoadMin16(ins.src[0], srcMask) : emitRegisterLoad(ins.src[0], srcMask),
+      min16 ? emitRegisterLoadMin16(ins.src[1], srcMask) : emitRegisterLoad(ins.src[1], srcMask),
     };
     
     DxbcRegisterValue dst;
-    dst.type.ctype  = ins.dst[0].dataType;
+    dst.type.ctype  = min16 ? DxbcScalarType::Float16 : ins.dst[0].dataType;
     dst.type.ccount = 1;
     dst.id = 0;
 
     uint32_t componentType = getVectorTypeId(dst.type);
     uint32_t componentCount = srcMask.popCount();
 
+    // Bloodframe: min16float has no exact result to preserve, so the driver
+    // may use its fastest 16-bit multiply-add unless the shader is precise.
+    const bool relaxed = min16 && !ins.controls.precise() && !m_precise;
+
     for (uint32_t i = 0; i < componentCount; i++) {
-      if (dst.id) {
+      if (dst.id && relaxed) {
+        dst.id = m_module.opFAdd(componentType, dst.id,
+          m_module.opFMul(componentType,
+            m_module.opCompositeExtract(componentType, src.at(0).id, 1, &i),
+            m_module.opCompositeExtract(componentType, src.at(1).id, 1, &i)));
+      } else if (dst.id) {
         dst.id = m_module.opFFma(componentType,
           m_module.opCompositeExtract(componentType, src.at(0).id, 1, &i),
           m_module.opCompositeExtract(componentType, src.at(1).id, 1, &i),
@@ -2099,7 +2115,8 @@ namespace dxvk {
       // Unconditionally mark as precise since the exact order of operation
       // matters for some games, even if the instruction itself is not marked
       // as precise.
-      m_module.decorate(dst.id, spv::DecorationNoContraction);
+      if (!relaxed)
+        m_module.decorate(dst.id, spv::DecorationNoContraction);
     }
 
     dst = emitDstOperandModifiers(dst, ins.modifiers);
@@ -4772,6 +4789,29 @@ namespace dxvk {
   }
   
   
+  DxbcRegisterValue DxbcCompiler::emitBuildConstVecf16(
+    const std::array<float, 4>&   values,
+    const DxbcRegMask&            writeMask) {
+    std::array<uint32_t, 4> ids = { 0, 0, 0, 0 };
+    uint32_t componentIndex = 0;
+    
+    for (uint32_t i = 0; i < values.size(); i++) {
+      if (writeMask[i])
+        ids[componentIndex++] = m_module.constf16(values[i]);
+    }
+    
+    DxbcRegisterValue result;
+    result.type.ctype  = DxbcScalarType::Float16;
+    result.type.ccount = componentIndex;
+    result.id = componentIndex > 1
+      ? m_module.constComposite(
+          getVectorTypeId(result.type),
+          componentIndex, ids.data())
+      : ids[0];
+    return result;
+  }
+  
+  
   DxbcRegisterValue DxbcCompiler::emitBuildConstVecf32(
           float                   x,
           float                   y,
@@ -4916,6 +4956,23 @@ namespace dxvk {
 
     if (srcType == dstType)
       return srcValue;
+    
+    // Bloodframe: a min16float value stands for a 32-bit
+    // one, so convert it before looking at any bits.
+    if (srcType == DxbcScalarType::Float16 || dstType == DxbcScalarType::Float16) {
+      const bool widen = srcType == DxbcScalarType::Float16;
+      
+      if (!widen)
+        srcValue = emitRegisterBitcast(srcValue, DxbcScalarType::Float32);
+      
+      DxbcRegisterValue converted;
+      converted.type.ctype  = widen ? DxbcScalarType::Float32 : DxbcScalarType::Float16;
+      converted.type.ccount = srcValue.type.ccount;
+      converted.id = m_module.opFConvert(
+        getVectorTypeId(converted.type), srcValue.id);
+      
+      return widen ? emitRegisterBitcast(converted, dstType) : converted;
+    }
     
     DxbcRegisterValue result;
     result.type.ctype  = dstType;
@@ -5071,6 +5128,7 @@ namespace dxvk {
     const uint32_t typeId = getVectorTypeId(value.type);
     
     switch (value.type.ctype) {
+      case DxbcScalarType::Float16:
       case DxbcScalarType::Float32: value.id = m_module.opFAbs(typeId, value.id); break;
       case DxbcScalarType::Float64: value.id = m_module.opFAbs(typeId, value.id); break;
       case DxbcScalarType::Sint32:  value.id = m_module.opSAbs(typeId, value.id); break;
@@ -5087,6 +5145,7 @@ namespace dxvk {
     const uint32_t typeId = getVectorTypeId(value.type);
     
     switch (value.type.ctype) {
+      case DxbcScalarType::Float16:
       case DxbcScalarType::Float32: value.id = m_module.opFNegate(typeId, value.id); break;
       case DxbcScalarType::Float64: value.id = m_module.opFNegate(typeId, value.id); break;
       case DxbcScalarType::Sint32:  value.id = m_module.opSNegate(typeId, value.id); break;
@@ -5182,6 +5241,10 @@ namespace dxvk {
         mask = DxbcRegMask::firstN(value.type.ccount);
         vec0 = emitBuildConstVecf32(0.0f, 0.0f, 0.0f, 0.0f, mask);
         vec1 = emitBuildConstVecf32(1.0f, 1.0f, 1.0f, 1.0f, mask);
+      } else if (value.type.ctype == DxbcScalarType::Float16) {
+        mask = DxbcRegMask::firstN(value.type.ccount);
+        vec0 = emitBuildConstVecf16({ 0.0f, 0.0f, 0.0f, 0.0f }, mask);
+        vec1 = emitBuildConstVecf16({ 1.0f, 1.0f, 1.0f, 1.0f }, mask);
       } else if (value.type.ctype == DxbcScalarType::Float64) {
         mask = DxbcRegMask::firstN(value.type.ccount * 2);
         vec0 = emitBuildConstVecf64(0.0, 0.0, mask);
@@ -5230,33 +5293,45 @@ namespace dxvk {
   }
   
   
+  bool DxbcCompiler::isMin16Temp(
+    const DxbcRegister&           operand) const {
+    return m_moduleInfo.options.min16Float
+        && m_analysis->usesMin16Float
+        && isMin16FloatTemp(operand);
+  }
+  
+  
   DxbcRegisterPointer DxbcCompiler::emitGetTempPtr(
     const DxbcRegister&           operand) {
     // r# regs are indexed as follows:
     //    (0) register index (immediate)
     uint32_t regIdx = operand.idx[0].offset;
 
-    if (regIdx >= m_rRegs.size())
-      m_rRegs.resize(regIdx + 1, 0u);
+    const bool min16 = isMin16Temp(operand);
+    const DxbcScalarType ctype = min16 ? DxbcScalarType::Float16 : DxbcScalarType::Float32;
+    std::vector<uint32_t>& regs = min16 ? m_rRegsMin16 : m_rRegs;
 
-    if (!m_rRegs.at(regIdx)) {
+    if (regIdx >= regs.size())
+      regs.resize(regIdx + 1, 0u);
+
+    if (!regs.at(regIdx)) {
       DxbcRegisterInfo info;
-      info.type.ctype   = DxbcScalarType::Float32;
+      info.type.ctype   = ctype;
       info.type.ccount  = 4;
       info.type.alength = 0;
       info.sclass       = spv::StorageClassPrivate;
 
       uint32_t varId = emitNewVariable(info);
-      m_rRegs.at(regIdx) = varId;
+      regs.at(regIdx) = varId;
 
       m_module.setDebugName(varId,
-        str::format("r", regIdx).c_str());
+        str::format(min16 ? "h" : "r", regIdx).c_str());
     }
 
     DxbcRegisterPointer result;
-    result.type.ctype  = DxbcScalarType::Float32;
+    result.type.ctype  = ctype;
     result.type.ccount = 4;
-    result.id = m_rRegs.at(regIdx);
+    result.id = regs.at(regIdx);
     return result;
   }
   
@@ -5997,6 +6072,55 @@ namespace dxvk {
     result = emitRegisterBitcast(result, reg.dataType);
     result = emitSrcOperandModifiers(result, reg.modifiers);
     return result;
+  }
+  
+  
+  bool DxbcCompiler::isMin16Instruction(
+    const DxbcShaderInstruction&  ins) const {
+    switch (ins.op) {
+      case DxbcOpcode::Mov:
+      case DxbcOpcode::Add:
+      case DxbcOpcode::Mad:
+      case DxbcOpcode::Max:
+      case DxbcOpcode::Min:
+      case DxbcOpcode::Mul:
+      case DxbcOpcode::Dp2:
+      case DxbcOpcode::Dp3:
+      case DxbcOpcode::Dp4:
+        break;
+      
+      default:
+        return false;
+    }
+    
+    if (!isMin16Temp(ins.dst[0]))
+      return false;
+    
+    for (uint32_t i = 0; i < ins.srcCount; i++) {
+      if (ins.src[i].type != DxbcOperandType::Imm32 && !isMin16Temp(ins.src[i]))
+        return false;
+    }
+    
+    return true;
+  }
+  
+  
+  DxbcRegisterValue DxbcCompiler::emitRegisterLoadMin16(
+    const DxbcRegister&           reg,
+          DxbcRegMask             writeMask) {
+    if (reg.type == DxbcOperandType::Imm32) {
+      const bool scalar = reg.componentCount == DxbcComponentCount::Component1;
+      std::array<float, 4> values = { };
+      
+      for (uint32_t i = 0; i < values.size(); i++)
+        std::memcpy(&values[i], scalar ? &reg.imm.u32_1 : &reg.imm.u32_4[i], sizeof(float));
+      
+      return emitBuildConstVecf16(values, writeMask);
+    }
+    
+    DxbcRegisterValue result = emitRegisterLoadRaw(reg);
+    result = emitRegisterSwizzle(result, reg.swizzle, writeMask);
+    return emitSrcOperandModifiers(result, reg.modifiers);
   }
   
   
@@ -8160,6 +8284,9 @@ namespace dxvk {
     if (type == DxbcScalarType::Float64)
       m_module.enableCapability(spv::CapabilityFloat64);
     
+    if (type == DxbcScalarType::Float16)
+      m_module.enableCapability(spv::CapabilityFloat16);
+    
     if (type == DxbcScalarType::Sint64 || type == DxbcScalarType::Uint64)
       m_module.enableCapability(spv::CapabilityInt64);
     
@@ -8168,6 +8295,7 @@ namespace dxvk {
       case DxbcScalarType::Uint64:  return m_module.defIntType(64, 0);
       case DxbcScalarType::Sint32:  return m_module.defIntType(32, 1);
       case DxbcScalarType::Sint64:  return m_module.defIntType(64, 1);
+      case DxbcScalarType::Float16: return m_module.defFloatType(16);
       case DxbcScalarType::Float32: return m_module.defFloatType(32);
       case DxbcScalarType::Float64: return m_module.defFloatType(64);
       case DxbcScalarType::Bool:    return m_module.defBoolType();

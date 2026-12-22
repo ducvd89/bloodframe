@@ -89,7 +89,7 @@ private:
     uint32_t stride{};
 };
 
-void run(const char* dll, VkInstance instance) {
+void run(const char* dll, VkInstance instance, bool fp16) {
     char err[1024]{};
     BbLsfgConfigV2 config{};
     config.struct_size = sizeof(config);
@@ -100,6 +100,7 @@ void run(const char* dll, VkInstance instance) {
     config.config.flow_scale = 0.5F;
     config.config.generation_count = 3;
     config.config.shared_format = VK_FORMAT_R8G8B8A8_UNORM;
+    config.config.fp16 = fp16 ? 1 : 0;
 
     uint32_t count = 1;
     VkPhysicalDevice physical{};
@@ -115,8 +116,13 @@ void run(const char* dll, VkInstance instance) {
     BbLsfgInfo info{};
     require(bb_lsfg_init_v2(&config, &info, err, sizeof(err)) == 0, err);
     require(bb_lsfg_backend() == BB_LSFG_BACKEND_LSFG4, "wrong backend");
-    require(bb_lsfg_shader_set(nullptr, 0) == BB_LSFG_SET_FP32_DXBC, "wrong shader set");
     char line[1024]{};
+    // A GPU without shaderFloat16 runs in full precision and says so.
+    const bool half = bb_lsfg_precision(line, sizeof(line)) == 1;
+    std::printf("--- asked for %s, runs %s (%s)\n", fp16 ? "FP16" : "FP32", half ? "FP16" : "FP32", line);
+    require(fp16 || !half, "half precision although turned off");
+    require(bb_lsfg_shader_set(nullptr, 0) == (half ? BB_LSFG_SET_FP16_DXBC : BB_LSFG_SET_FP32_DXBC),
+            "wrong shader set");
     bb_lsfg_diagnostics(line, sizeof(line));
     std::printf("%s\n", line);
 
@@ -130,6 +136,8 @@ void run(const char* dll, VkInstance instance) {
             const int ctx = bb_lsfg_create_context(in[0].handle(), in[1].handle(), outs.data(), 3,
                 kWidth, kHeight, VK_FORMAT_R8G8B8A8_UNORM, err, sizeof(err));
             require(ctx >= 0, err);
+            // The shaders were compiled with the context: a driver may have refused them just now.
+            require((bb_lsfg_precision(line, sizeof(line)) == 1) == half, line);
             int frame = 0;
             for (const uint32_t generated : { 1U, 1U, 3U, 0U, 2U, 3U, 1U }) {
                 const float shift = kPan * static_cast<float>(frame);
@@ -179,9 +187,10 @@ int main(int argc, char** argv) {
         VkInstanceCreateInfo create{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
         create.pApplicationInfo = &app;
         require(vkCreateInstance(&create, nullptr, &instance) == VK_SUCCESS, "host Vulkan instance failed");
-        run(argv[1], instance);
+        run(argv[1], instance, false);
+        run(argv[1], instance, true);
         vkDestroyInstance(instance, nullptr);
-        std::printf("PASS: LSFG 4.0 generated frames, history, context recreation, shutdown\n");
+        std::printf("PASS: LSFG 4.0 FP32 and FP16 (see above for what ran), history, context recreation, shutdown\n");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
