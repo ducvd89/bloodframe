@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <algorithm>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <mutex>
@@ -106,33 +108,46 @@ void Extract::setDllPath(const std::string& path) {
     dllPathStorage() = path;
 }
 
+namespace {
+    // Reads the dll unless it is loaded, then checks that it has what the caller is going to use.
+    // Nothing stays cached when it has not, so that a newer dll can be tried.
+    void loadDll(const std::function<void()>& check) {
+        const std::string dllPath = getDllPath();
+        std::lock_guard lock(shadersMutex());
+        try {
+            if (shaders().empty()) {
+                peparse::parsed_pe* dll = peparse::ParsePEFromFile(dllPath.c_str());
+                if (!dll)
+                    throw std::runtime_error("Unable to read Lossless.dll (" + dllPath + ")");
+                const std::unique_ptr<peparse::parsed_pe, decltype(&peparse::DestructParsedPE)>
+                    owner(dll, peparse::DestructParsedPE);
+                peparse::IterRsrc(dll, on_resource, nullptr);
+            }
+            check();
+        } catch (...) {
+            shaders().clear();
+            throw;
+        }
+    }
+}
+
 void Extract::extractShaders() {
-    const std::string dllPath = getDllPath();
-    std::lock_guard lock(shadersMutex());
-    if (!shaders().empty())
-        return;
-
-    shaders().clear();
-    // parse the dll
-    peparse::parsed_pe* dll = peparse::ParsePEFromFile(dllPath.c_str());
-    if (!dll)
-        throw std::runtime_error("Unable to read Lossless.dll (" + dllPath + ")");
-
-    try {
-        peparse::IterRsrc(dll, on_resource, nullptr);
-
-        // ensure all shaders are present before publishing the cache as ready
+    loadDll([] {
         for (const auto& [name, idx] : nameIdxTable)
             if (shaders().find(idx) == shaders().end())
                 throw std::runtime_error(
                     "Shader not found: " + name
                     + ".\n- Is Lossless Scaling up to date?");
-    } catch (...) {
-        peparse::DestructParsedPE(dll);
-        shaders().clear();
-        throw;
-    }
-    peparse::DestructParsedPE(dll);
+    });
+}
+
+void Extract::extractShaders(uint32_t firstId, uint32_t lastId, const std::string& needs) {
+    loadDll([&] {
+        for (uint32_t id = firstId; id <= lastId; ++id)
+            if (shaders().find(id) == shaders().end())
+                throw std::runtime_error("This Lossless.dll has no shader "
+                    + std::to_string(id) + ": " + needs);
+    });
 }
 
 std::vector<uint8_t> Extract::getShader(const std::string& name) {

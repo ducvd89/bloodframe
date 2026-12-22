@@ -5,18 +5,18 @@ Frame generation for native Android (Bionic) Vulkan apps. Bloodframe is one shar
 hands it real frames as `AHardwareBuffer`s and gets generated frames back as `AHardwareBuffer`s with sync
 files, so the host keeps its own presentation.
 
-Two backends sit behind the same C API:
+Three backends sit behind the same C API:
 
-| | **LSFG 3.1** | **MAKO-FG (experimental, new in 2.0)** |
-|---|---|---|
-| Model | Lossless Scaling Frame Generation 3.1 | MAKO-FG V1.24 learned blend + Bloodframe's own motion estimation |
-| Needs | Your own `Lossless.dll` (Lossless Scaling, Steam app 993090) | The MAKO-FG V1.24 model files (downloaded separately, SHA-256 checked) |
-| Init | `bb_lsfg_init` | `bb_lsfg_init_v2` with `BB_LSFG_BACKEND_MAKO_EXPERIMENTAL` |
-| Formats | RGBA8, RGBA16F | RGBA8 (SDR) only |
-| Precision | FP16 or FP32 SPIR-V from the dll; DXBC translation as the last resort | FP16 motion analysis, FP32 blend |
-| Licence of what it runs | Your Lossless Scaling licence | CC BY-NC 4.0, non-commercial only |
+| | **LSFG 3.1** | **LSFG 4.0 (new, not yet run on a phone)** | **MAKO-FG (experimental, new in 2.0)** |
+|---|---|---|---|
+| Model | Lossless Scaling Frame Generation 3.1 | Lossless Scaling Frame Generation 4.0 | MAKO-FG V1.24 learned blend + Bloodframe's own motion estimation |
+| Needs | Your own `Lossless.dll` (Lossless Scaling, Steam app 993090) | The same, from Lossless Scaling 3.3 or newer | The MAKO-FG V1.24 model files (downloaded separately, SHA-256 checked) |
+| Init | `bb_lsfg_init` | `bb_lsfg_init_v2` with `BB_LSFG_BACKEND_LSFG4` | `bb_lsfg_init_v2` with `BB_LSFG_BACKEND_MAKO_EXPERIMENTAL` |
+| Formats | RGBA8, RGBA16F | RGBA8, RGBA16F | RGBA8 (SDR) only |
+| Precision | FP16 or FP32 SPIR-V from the dll; DXBC translation as the last resort | FP32, translated from the dll's DXBC | FP16 motion analysis, FP32 blend |
+| Licence of what it runs | Your Lossless Scaling licence | Your Lossless Scaling licence | CC BY-NC 4.0, non-commercial only |
 
-Neither backend's model is in this repository or in its builds.
+No backend's model is in this repository or in its builds.
 
 ## Tested on
 
@@ -84,7 +84,7 @@ The downloader pins a Hugging Face revision, checks every file against `mako/rel
 original licence. Host integration, the sync contract and limitations are in
 [docs/MAKO_FG_ANDROID.md](docs/MAKO_FG_ANDROID.md).
 
-## The LSFG backend
+## The LSFG 3.1 backend
 
 - **Your own `Lossless.dll`.** The shaders are read at run time from the `Lossless.dll` of your own copy of
   Lossless Scaling; the host gives the path (`BbLsfgConfig.dll_path`).
@@ -95,6 +95,30 @@ original licence. Host integration, the sync contract and limitations are in
      that rejects a set at the first context. The fallback holds for the rest of the process.
 
   `bb_lsfg_shader_set()` reports which set runs and why; `bb_lsfg_precision()` reports half or full.
+- **Lossless Scaling 3.3 dropped the SPIR-V sets.** With its `Lossless.dll` (checked with 3.3.0.0), LSFG 3.1
+  always runs from the DXBC translation, the path that ghosted on Adreno 830. For the SPIR-V sets, keep the
+  dll of an older version.
+
+## The LSFG 4.0 backend
+
+`BB_LSFG_BACKEND_LSFG4` runs the LSFG 4.0 shaders of Lossless Scaling 3.3 or newer (resources 401–432 of the
+`Lossless.dll`). It is opt-in: `bb_lsfg_init` still starts LSFG 3.1.
+
+- **How a frame is made.** Motion between two real frames is searched once, in both directions, over an image
+  pyramid. Each generated frame is then a single pass, so 3× and 4× cost little more than 2×. A mask of still
+  overlays keeps the HUD in place.
+- **One model.** `performance` and `fp16` are ignored: the dll has one LSFG 4.0 model, and only as DXBC.
+- **`flow_scale`** sets the resolution of the motion search, as for 3.1. The shorter side of the frames times
+  the flow scale must be at least 17 pixels.
+- **Memory:** about 63 MB of images at 1920×1080 with flow scale 1.0, 28 MB with 0.5.
+- **Old dll or old library:** `bb_lsfg_init_v2` returns -1 and says why, so a host can fall back to
+  `BB_LSFG_BACKEND_LSFG`.
+
+The pass graph (`framegen/v4.0_src/graph.cpp`) is plain data. `lsfg4-graph-test` checks it on any machine
+without a GPU or the dll. On a phone, configure with `-DBLOODFRAME_BUILD_SMOKE=ON`, build
+`bloodframe-lsfg4-smoke`, and run it next to `libbloodframe.so`, `libc++_shared.so` and your dll:
+
+    LD_LIBRARY_PATH=. ./bloodframe-lsfg4-smoke ./Lossless.dll
 
 ## C API
 
@@ -113,7 +137,7 @@ Nothing throws; failures return -1 and write a message into the `err` buffer.
 - **Not a layer.** Bloodframe is not a Vulkan layer and has no config file: the host decides everything
   through the C API.
 - **Compatible with 1.x hosts.** `bb_lsfg_init` and `BbLsfgConfig` are unchanged, so a 1.x host keeps
-  running LSFG. A host opts into MAKO-FG by resolving `bb_lsfg_init_v2` with `dlsym`.
+  running LSFG 3.1. A host opts into LSFG 4.0 or MAKO-FG by resolving `bb_lsfg_init_v2` with `dlsym`.
 
 ## Building
 
@@ -181,7 +205,8 @@ Scaling" and "MAKO-FG" are named only to say which models the library is compati
 
   The fork's Vulkan layer, toml11 and UI are not built.
 - **`framegen/`:** the Vulkan instance can come from the host's `vkGetInstanceProcAddr`, SPIR-V 1.0 modules
-  are taken unchanged, and `shaderFloat16` is enabled only when the host asks for it.
+  are taken unchanged, and `shaderFloat16` is enabled only when the host asks for it. `v4.0_src/` is the LSFG
+  4.0 backend.
 - **`src/extract/`:** the `Lossless.dll` is read from a path the host sets, and the extractor hands out the
   dll's resources and shader names.
 - **`mako/`, new in 2.0:** the independent MAKO-FG runtime, its shaders, and model loading and verification.

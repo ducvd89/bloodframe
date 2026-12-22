@@ -1,4 +1,4 @@
-# libbloodframe.so: Bloodframe, Lossless Scaling Frame Generation 3.1 for native Android (Vulkan).
+# libbloodframe.so: Bloodframe, Lossless Scaling Frame Generation 3.1 and 4.0 for native Android (Vulkan).
 # Based on lsfg-vk 1.0 by PancakeTAS (MIT) via GameNative's Android fork (this repository's history).
 # The framegen backend (framegen/), the Lossless.dll shader extraction (src/extract/) and dxbc, pe-parse and
 # volk are linked into ONE shared library behind the small C API of bb_lsfg.h (bb_lsfg_*, bb_lsfg.map).
@@ -59,10 +59,15 @@ target_link_options(bloodframe PRIVATE
   -Wl,--exclude-libs,ALL
   -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/bb_lsfg.map)
 
-option(BLOODFRAME_BUILD_SMOKE "Build the on-device MAKO AHardwareBuffer smoke test" OFF)
+option(BLOODFRAME_BUILD_SMOKE "Build the on-device AHardwareBuffer smoke tests" OFF)
 if(BLOODFRAME_BUILD_SMOKE)
   add_executable(bloodframe-mako-smoke tests/mako_smoke.cpp)
   target_compile_features(bloodframe-mako-smoke PRIVATE cxx_std_20)
   target_include_directories(bloodframe-mako-smoke PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
   target_link_libraries(bloodframe-mako-smoke PRIVATE bloodframe nativewindow vulkan)
+
+  add_executable(bloodframe-lsfg4-smoke tests/lsfg4_smoke.cpp)
+  target_compile_features(bloodframe-lsfg4-smoke PRIVATE cxx_std_20)
+  target_include_directories(bloodframe-lsfg4-smoke PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(bloodframe-lsfg4-smoke PRIVATE bloodframe nativewindow vulkan)
 endif()

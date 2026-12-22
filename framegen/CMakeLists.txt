@@ -23,6 +23,7 @@ file(GLOB SOURCES
     "v3.1p_src/shaders/*.cpp"
     "v3.1p_src/utils/*.cpp"
     "v3.1p_src/*.cpp"
+    "v4.0_src/*.cpp"
 )
 
 add_library(lsfg-vk-framegen STATIC ${SOURCES})
@@ -34,7 +35,8 @@ target_include_directories(lsfg-vk-framegen
     PUBLIC include
     PUBLIC public
     PRIVATE v3.1_include
-    PRIVATE v3.1p_include)
+    PRIVATE v3.1p_include
+    PRIVATE v4.0_include)
 target_link_libraries(lsfg-vk-framegen
     PUBLIC volk)
 
@@ -62,6 +64,15 @@ if(BUILD_TESTING)
         CXX_STANDARD_REQUIRED ON)
     target_include_directories(lsfg-spirv-compat-test PRIVATE include)
     add_test(NAME lsfg-spirv-compat COMMAND lsfg-spirv-compat-test)
+
+    add_executable(lsfg4-graph-test
+        tests/lsfg4_graph_test.cpp
+        v4.0_src/graph.cpp)
+    set_target_properties(lsfg4-graph-test PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON)
+    target_include_directories(lsfg4-graph-test PRIVATE v4.0_include)
+    add_test(NAME lsfg4-graph COMMAND lsfg4-graph-test)
 endif()
 
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")

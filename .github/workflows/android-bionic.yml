@@ -91,6 +91,12 @@ jobs:
             -o /tmp/lsfg-spirv-compat-test
           /tmp/lsfg-spirv-compat-test
           g++ -std=c++20 -Wall -Wextra -Werror \
+            -Iframegen/v4.0_include \
+            framegen/v4.0_src/graph.cpp \
+            framegen/tests/lsfg4_graph_test.cpp \
+            -o /tmp/lsfg4-graph-test
+          /tmp/lsfg4-graph-test
+          g++ -std=c++20 -Wall -Wextra -Werror \
             -Iinclude \
             src/adaptive_flow_controller.cpp \
             tests/adaptive_flow_controller_test.cpp \

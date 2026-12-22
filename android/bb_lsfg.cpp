@@ -28,6 +28,7 @@
 #include "extract/trans.hpp"
 #include "lsfg_3_1.hpp"
 #include "lsfg_3_1p.hpp"
+#include "lsfg_4_0.hpp"
 #include "lsfg_backend.hpp"
 
 namespace {
@@ -95,6 +96,12 @@ void pick_set() {
 // Which SPIR-V sets of the Lossless.dll can run (the GPU's side, shaderFloat16, is known once the
 // device exists: start_runtime()).
 void choose_shaders() {
+    if (g_backend == BB_LSFG_BACKEND_LSFG4) {
+        // LSFG 4.0 is in the dll as DXBC only, so there is nothing to choose or to fall back from.
+        g_set = SetDxbc;
+        g_reason = "the Lossless.dll has the LSFG 4.0 shaders only as DXBC";
+        return;
+    }
     g_unavailable[SetFp16Spirv] = g_fp16_requested ? BbSpirv::Prepare(BbSpirv::Set::Half)
                                                    : "turned off in the settings";
     g_unavailable[SetFp32Spirv] = BbSpirv::Prepare(BbSpirv::Set::Full);
@@ -136,7 +143,12 @@ void initialize_runtime() {
     const auto count = static_cast<uint64_t>(g_config.generation_count);
     // The device enables shaderFloat16 only when the half-precision shaders are going to use it.
     LSFG::setShaderFloat16Requested(g_set == SetFp16Spirv);
-    if (g_performance) {
+    if (g_backend == BB_LSFG_BACKEND_LSFG4) {
+        LSFG_4_0::initialize(identity, format, hdr, g_config.flow_scale, count, [](uint32_t id) {
+            return Extract::translateShader(Extract::getResource(id));
+        });
+        g_diag = LSFG_4_0::getBackendDiagnostics();
+    } else if (g_performance) {
         LSFG_3_1P::initialize(identity, format, hdr, inverse_scale, count, loader);
         g_diag = LSFG_3_1P::getBackendDiagnostics();
     } else {
@@ -146,7 +158,9 @@ void initialize_runtime() {
 }
 
 void finalize_runtime() {
-    if (g_performance) {
+    if (g_backend == BB_LSFG_BACKEND_LSFG4) {
+        LSFG_4_0::finalize();
+    } else if (g_performance) {
         LSFG_3_1P::finalize();
     } else {
         LSFG_3_1::finalize();
@@ -185,7 +199,7 @@ static int init_backend(const BbLsfgConfig* config, BbLsfgInfo* info, char* err,
     std::scoped_lock lock{g_mutex};
     try {
         if (config == nullptr || config->vk_get_instance_proc_addr == nullptr ||
-            (backend == BB_LSFG_BACKEND_LSFG && config->dll_path == nullptr) || config->generation_count < 1 ||
+            (backend != BB_LSFG_BACKEND_MAKO_EXPERIMENTAL && config->dll_path == nullptr) || config->generation_count < 1 ||
             config->generation_count > 3 || !(config->flow_scale >= 0.25F && config->flow_scale <= 1.0F)) {
             set_error(err, err_len, "bb_lsfg_init: invalid configuration");
             return -1;
@@ -203,16 +217,22 @@ static int init_backend(const BbLsfgConfig* config, BbLsfgInfo* info, char* err,
             __android_log_print(ANDROID_LOG_INFO, "bb_lsfg", "Bloodframe 2.0: %s", g_reason.c_str());
             return 0;
         }
-        g_backend = BB_LSFG_BACKEND_LSFG;
+        g_backend = backend;
         g_dll_path = config->dll_path;
         g_config.dll_path = g_dll_path.c_str();
-        g_performance = config->performance != 0;
+        // LSFG 4.0 has one model.
+        g_performance = backend == BB_LSFG_BACKEND_LSFG && config->performance != 0;
         g_fp16_requested = config->fp16 != 0;
         LSFG::setInstanceProcAddr(reinterpret_cast<PFN_vkGetInstanceProcAddr>(config->vk_get_instance_proc_addr));
         Extract::setDllPath(g_dll_path);
         // The shaders first: a missing or old Lossless.dll is the likeliest failure and costs no GPU
         // work to find out.
-        Extract::extractShaders();
+        if (backend == BB_LSFG_BACKEND_LSFG4) {
+            Extract::extractShaders(LSFG_4_0::firstShader, LSFG_4_0::lastShader,
+                                    "LSFG 4.0 needs Lossless Scaling 3.3 or newer");
+        } else {
+            Extract::extractShaders();
+        }
         choose_shaders();
         start_runtime();
         if (g_diag.ahbTransportMode == LSFG::AhbTransportMode::Unsupported) {
@@ -248,7 +268,8 @@ int bb_lsfg_init(const BbLsfgConfig* config, BbLsfgInfo* info, char* err, size_t
 int bb_lsfg_init_v2(const BbLsfgConfigV2* config, BbLsfgInfo* info, char* err, size_t err_len) {
     if (config == nullptr || config->struct_size != sizeof(BbLsfgConfigV2) ||
         config->version != BB_LSFG_CONFIG_VERSION || config->reserved != 0 ||
-        (config->backend != BB_LSFG_BACKEND_LSFG && config->backend != BB_LSFG_BACKEND_MAKO_EXPERIMENTAL)) {
+        (config->backend != BB_LSFG_BACKEND_LSFG && config->backend != BB_LSFG_BACKEND_MAKO_EXPERIMENTAL &&
+         config->backend != BB_LSFG_BACKEND_LSFG4)) {
         set_error(err, err_len, "bb_lsfg_init_v2: invalid version, size, or backend");
         return -1;
     }
@@ -282,6 +303,9 @@ int bb_lsfg_create_context(struct AHardwareBuffer* in0, struct AHardwareBuffer* 
         const VkExtent2D extent{width, height};
         const auto vk_format = static_cast<VkFormat>(format);
         const auto make = [&]() {
+            if (g_backend == BB_LSFG_BACKEND_LSFG4) {
+                return LSFG_4_0::createContextFromAHB(in0, in1, outputs, extent, vk_format);
+            }
             return g_performance ? LSFG_3_1P::createContextFromAHB(in0, in1, outputs, extent, vk_format)
                                  : LSFG_3_1::createContextFromAHB(in0, in1, outputs, extent, vk_format);
         };
@@ -329,8 +353,9 @@ int bb_lsfg_present(int ctx, int in_sem_fd, uint32_t count, BbLsfgPresent* out, 
         // The input semaphore is a sync file (or -1, already signaled); the framegen imports it.
         constexpr auto handle_type = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
         const LSFG::AndroidFrameSyncFds sync =
-            g_performance ? LSFG_3_1P::presentContextWithCountExportSyncFd(ctx, in_sem_fd, count, handle_type)
-                          : LSFG_3_1::presentContextWithCountExportSyncFd(ctx, in_sem_fd, count, handle_type);
+            g_backend == BB_LSFG_BACKEND_LSFG4 ? LSFG_4_0::presentContextExportSyncFd(ctx, in_sem_fd, count)
+            : g_performance ? LSFG_3_1P::presentContextWithCountExportSyncFd(ctx, in_sem_fd, count, handle_type)
+                            : LSFG_3_1::presentContextWithCountExportSyncFd(ctx, in_sem_fd, count, handle_type);
         out->gpu_synced = sync.gpuDependenciesExported ? 1 : 0;
         for (size_t i = 0; i < sync.outputReadyFds.size() && i < 3; ++i) {
             out->out_ready_fd[i] = sync.outputReadyFds[i];
@@ -353,8 +378,9 @@ int bb_lsfg_wait(int ctx, uint64_t timeout_ns) {
         }
         if (g_backend == BB_LSFG_BACKEND_MAKO_EXPERIMENTAL)
             return BbMako::wait(ctx, timeout_ns) ? 0 : -1;
-        const bool done = g_performance ? LSFG_3_1P::waitContext(ctx, timeout_ns)
-                                        : LSFG_3_1::waitContext(ctx, timeout_ns);
+        const bool done = g_backend == BB_LSFG_BACKEND_LSFG4 ? LSFG_4_0::waitContext(ctx, timeout_ns)
+                          : g_performance                    ? LSFG_3_1P::waitContext(ctx, timeout_ns)
+                                                             : LSFG_3_1::waitContext(ctx, timeout_ns);
         return done ? 0 : -1;
     } catch (...) {
         return -1;
@@ -371,7 +397,9 @@ void bb_lsfg_destroy_context(int ctx) {
             BbMako::destroy(ctx);
             return;
         }
-        if (g_performance) {
+        if (g_backend == BB_LSFG_BACKEND_LSFG4) {
+            LSFG_4_0::deleteContext(ctx);
+        } else if (g_performance) {
             LSFG_3_1P::deleteContext(ctx);
         } else {
             LSFG_3_1::deleteContext(ctx);
@@ -446,7 +474,8 @@ int bb_lsfg_diagnostics(char* buf, size_t len) {
                   "model=%s driver=\"%s\" (id %u, %s) api=%u.%u.%u ahb_transport=%s "
                   "input_copy=%d output_copy=%d vulkan_path=%s sync_path=%s spirv=0x%x sync_fd=%d "
                   "opaque_fd=%d precision=%s shaders=\"%s\" null_descriptor=%d",
-                  g_performance ? "performance" : "quality", d.driverName.c_str(),
+                  g_backend == BB_LSFG_BACKEND_LSFG4 ? "lsfg-4.0" : g_performance ? "performance" : "quality",
+                  d.driverName.c_str(),
                   static_cast<unsigned>(d.driverId), d.driverInfo.c_str(), VK_API_VERSION_MAJOR(d.apiVersion),
                   VK_API_VERSION_MINOR(d.apiVersion), VK_API_VERSION_PATCH(d.apiVersion),
                   LSFG::ahbTransportModeName(d.ahbTransportMode),

@@ -17,6 +17,18 @@ namespace Extract {
     void extractShaders();
 
     ///
+    /// bloodframe: load the Lossless.dll and check that it has a range of resources, for models whose
+    /// shaders are asked for by id (getResource) and not by name.
+    ///
+    /// @param firstId The first resource id.
+    /// @param lastId The last resource id.
+    /// @param needs What the model needs, for the error message.
+    ///
+    /// @throws std::runtime_error if the dll cannot be read or a resource is missing.
+    ///
+    void extractShaders(uint32_t firstId, uint32_t lastId, const std::string& needs);
+
+    ///
     /// Get a shader by name.
     ///
     /// @param name The name of the shader to get.
