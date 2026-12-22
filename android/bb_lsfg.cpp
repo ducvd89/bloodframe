@@ -162,7 +162,8 @@ void initialize_runtime() {
     LSFG::setShaderFloat16Requested(runs_half());
     if (g_backend == BB_LSFG_BACKEND_LSFG4) {
         LSFG_4_0::initialize(identity, format, hdr, g_config.flow_scale, count, [](uint32_t id) {
-            return Extract::translateShader(Extract::getResource(id), g_lsfg4_half);
+            return g_lsfg4_half ? Extract::translateShaderMin16(Extract::getResource(id))
+                                : Extract::translateShader(Extract::getResource(id));
         });
         g_diag = LSFG_4_0::getBackendDiagnostics();
     } else if (g_performance) {
@@ -232,7 +233,7 @@ static int init_backend(const BbLsfgConfig* config, BbLsfgInfo* info, char* err,
             g_backend = backend;
             g_reason = BbMako::reason();
             g_initialized = true;
-            __android_log_print(ANDROID_LOG_INFO, "bb_lsfg", "Bloodframe 2.0: %s", g_reason.c_str());
+            __android_log_print(ANDROID_LOG_INFO, "bb_lsfg", "Bloodframe 2.1.0: %s", g_reason.c_str());
             return 0;
         }
         g_backend = backend;

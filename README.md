@@ -1,4 +1,4 @@
-# Bloodframe 2.0
+# Bloodframe 2.1.0
 
 Frame generation for native Android (Bionic) Vulkan apps. Bloodframe is one shared library,
 `libbloodframe.so`, that a host process loads to turn each frame it renders into 2, 3 or 4 frames. The host
@@ -7,7 +7,7 @@ files, so the host keeps its own presentation.
 
 Three backends sit behind the same C API:
 
-| | **LSFG 3.1** | **LSFG 4.0 (new, not yet run on a phone)** | **MAKO-FG (experimental, new in 2.0)** |
+| | **LSFG 3.1** | **LSFG 4.0 (new in 2.1.0, not yet run on a phone)** | **MAKO-FG (experimental, new in 2.0)** |
 |---|---|---|---|
 | Model | Lossless Scaling Frame Generation 3.1 | Lossless Scaling Frame Generation 4.0 | MAKO-FG V1.24 learned blend + Bloodframe's own motion estimation |
 | Needs | Your own `Lossless.dll` (Lossless Scaling, Steam app 993090) | The same, from Lossless Scaling 3.3 or newer | The MAKO-FG V1.24 model files (downloaded separately, SHA-256 checked) |

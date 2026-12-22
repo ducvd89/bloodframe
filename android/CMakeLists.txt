@@ -7,7 +7,7 @@
 # Either as a top-level project (cmake -S android) or through the root CMakeLists.txt's option
 # (cmake -S . -DBLOODFRAME=ON); build-android.sh does the NDK cross build.
 cmake_minimum_required(VERSION 3.18)
-project(bloodframe VERSION 2.0.0 LANGUAGES C CXX)
+project(bloodframe VERSION 2.1.0 LANGUAGES C CXX)
 
 # The fork's source tree: the repository root.
 if(NOT LSFG_SRC)
